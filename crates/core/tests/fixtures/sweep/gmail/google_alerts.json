@@ -19,6 +19,16 @@
       "from": "Google <no-reply@accounts.google.com>",
       "subject": "Security alert",
       "date": "2024-01-01T10:00:00Z"
+    },
+    {
+      "message_id": "18d690bd6805a3c1",
+      "from": "Google <noreply-accounts@google.com>",
+      "subject": "You shared some Google Account data with Example Notes"
+    },
+    {
+      "message_id": "18839c82cc05a3c1",
+      "from": "Google <noreply-accounts@google.com>",
+      "subject": "You shared some Google Account data with Example Planner"
     }
   ]
 }

@@ -62,6 +62,28 @@ impl Category {
     }
 }
 
+/// A header field the agent sends only for queries that ask for it.
+/// `message_id` and `from` are always sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraField {
+    /// The subject line (needed where the subject carries the information,
+    /// e.g. the app name in a security alert).
+    Subject,
+    /// The date as the connector gives it.
+    Date,
+}
+
+impl ExtraField {
+    /// Field name in the ingest payload.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtraField::Subject => "subject",
+            ExtraField::Date => "date",
+        }
+    }
+}
+
 /// One Gmail search the agent runs with its connector.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,10 +92,13 @@ pub struct Query {
     pub id: String,
     /// Gmail search syntax.
     pub q: String,
-    /// Fallback category when the subject matches no rule.
+    /// Category of every match (refined by the subject when one is sent).
     pub category: Category,
     /// Result cap for this query (1–100).
     pub max_results: u32,
+    /// Fields the agent must send besides `message_id` and `from`.
+    #[serde(default)]
+    pub also_send: Vec<ExtraField>,
 }
 
 /// Sender lists.
@@ -115,6 +140,8 @@ pub struct AlertRule {
     pub provider: String,
     /// Exact sender host the rule applies to.
     pub sender_host: String,
+    /// Exact local part (before `@`), for hosts that also send other mail.
+    pub sender_local: Option<String>,
     /// What the alert reveals.
     #[serde(rename = "type")]
     pub kind: AlertKind,
@@ -196,6 +223,13 @@ impl Rules {
             if query.q.trim().is_empty() || query.q.len() > 500 {
                 return Err(format!("query '{}': q must be 1-500 characters", query.id));
             }
+            let unique: BTreeSet<_> = query.also_send.iter().collect();
+            if unique.len() != query.also_send.len() {
+                return Err(format!(
+                    "query '{}': also_send lists a field twice",
+                    query.id
+                ));
+            }
         }
         if q.query.is_empty() || q.query.len() > 20 {
             return Err("queries.toml must define 1-20 queries".into());
@@ -214,6 +248,14 @@ impl Rules {
             }
         }
         for rule in &sub.alert {
+            let sender_parts = std::iter::once(&rule.sender_host).chain(&rule.sender_local);
+            for part in sender_parts {
+                if !is_lower_ascii_phrase(part) || part.contains(['@', ' ']) {
+                    return Err(format!(
+                        "subjects.toml: alert sender '{part}' must be lowercase ASCII without '@' or spaces"
+                    ));
+                }
+            }
             let matchers = [&rule.suffix, &rule.prefix, &rule.contains];
             let set: Vec<&String> = matchers.iter().filter_map(|m| m.as_ref()).collect();
             if set.len() != 1 {
@@ -286,6 +328,57 @@ mod tests {
             contains = "b"
         "#;
         assert!(Rules::parse(QUERIES_TOML, SENDERS_TOML, subjects).is_err());
+    }
+
+    #[test]
+    fn alert_queries_ask_for_subjects() {
+        let r = Rules::parse(QUERIES_TOML, SENDERS_TOML, SUBJECTS_TOML).expect("valid rules");
+        for q in r
+            .queries
+            .iter()
+            .filter(|q| q.category == Category::SecurityAlert)
+        {
+            assert!(
+                q.also_send.contains(&ExtraField::Subject),
+                "{}: alerts are classified by subject",
+                q.id
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_repeated_extra_fields() {
+        let base = r#"
+            [[query]]
+            id = "all"
+            q = "in:anywhere"
+            category = "welcome"
+            max_results = 5
+        "#;
+        assert!(
+            Rules::parse(
+                &format!("{base}also_send = [\"body\"]"),
+                SENDERS_TOML,
+                SUBJECTS_TOML
+            )
+            .is_err()
+        );
+        assert!(
+            Rules::parse(
+                &format!("{base}also_send = [\"subject\", \"subject\"]"),
+                SENDERS_TOML,
+                SUBJECTS_TOML
+            )
+            .is_err()
+        );
+        assert!(
+            Rules::parse(
+                &format!("{base}also_send = [\"date\"]"),
+                SENDERS_TOML,
+                SUBJECTS_TOML
+            )
+            .is_ok()
+        );
     }
 
     #[test]

@@ -160,16 +160,69 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
 
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
-    assert!(i["say"].as_str().expect("say").contains("Found 10 items"));
+    assert!(i["say"].as_str().expect("say").contains("Found 11 items"));
 
     let list = s.call(&["list"], None);
-    assert_eq!(list["data"]["total"], 10);
+    assert_eq!(list["data"]["total"], 11);
 
     assert!(
         s.bytes <= TOKEN_BUDGET_BYTES,
         "agent-facing output was {} bytes; budget is {TOKEN_BUDGET_BYTES}",
         s.bytes
     );
+}
+
+#[test]
+fn list_pages_through_every_item_in_agent_mode() {
+    let mut s = AgentSession::new("paging");
+    s.call(&["answer", "consent", "yes"], None);
+    let items: Vec<String> = (1..=30)
+        .map(|n| {
+            format!(
+                r#"{{"message_id":"<n{n}@site{n:02}.example>","from":"Example Site {n:02} <hi@site{n:02}.example>"}}"#
+            )
+        })
+        .collect();
+    let batch = format!(
+        r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{}]}}"#,
+        items.join(",")
+    );
+    assert_eq!(
+        s.call(&["ingest", "--kind", "gmail_headers"], Some(&batch))["data"]["stored"],
+        30
+    );
+
+    // Even a large --limit is cut to fit the agent output cap...
+    let page = s.call(&["list", "--limit", "50"], None);
+    let shown = page["data"]["shown"].as_u64().expect("shown");
+    assert!(shown < 30, "{page}");
+    assert_eq!(page["data"]["more"].as_u64(), Some(30 - shown));
+
+    // ...and next_page leads through every item exactly once.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args: Vec<String> = vec!["list".into()];
+    for _ in 0..10 {
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let page = s.call(&argv, None);
+        for item in page["data"]["items"].as_array().expect("items") {
+            assert!(seen.insert(item["id"].as_str().expect("id").to_string()));
+        }
+        let Some(next) = page["data"]["next_page"].as_array() else {
+            assert_eq!(page["data"]["more"], 0);
+            break;
+        };
+        let next: Vec<String> = next
+            .iter()
+            .map(|a| a.as_str().expect("arg").to_string())
+            .collect();
+        assert_eq!(next[0], "accountsweep");
+        args = next[1..]
+            .iter()
+            .filter(|a| *a != "--agent")
+            .cloned()
+            .collect();
+    }
+    assert_eq!(seen.len(), 30);
 }
 
 #[test]

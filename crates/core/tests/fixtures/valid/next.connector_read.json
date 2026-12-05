@@ -12,7 +12,8 @@
     {
       "id": "google_alerts",
       "q": "from:no-reply@accounts.google.com",
-      "max_results": 50
+      "max_results": 50,
+      "also_send": ["subject"]
     }
   ],
   "fields": [

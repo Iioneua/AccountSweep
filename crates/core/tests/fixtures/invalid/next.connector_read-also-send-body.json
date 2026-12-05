@@ -1,0 +1,26 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "discover",
+  "do": "connector_read",
+  "connector": "gmail",
+  "queries": [
+    {
+      "id": "google_alerts",
+      "q": "from:no-reply@accounts.google.com",
+      "max_results": 50,
+      "also_send": ["subject", "body"]
+    }
+  ],
+  "fields": [
+    "message_id",
+    "from",
+    "subject",
+    "date"
+  ],
+  "ingest_with": [
+    "accountsweep",
+    "ingest",
+    "--kind",
+    "gmail_headers"
+  ]
+}

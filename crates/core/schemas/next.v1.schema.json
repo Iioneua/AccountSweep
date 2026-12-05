@@ -102,12 +102,19 @@
             "properties": {
               "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,40}$" },
               "q": { "type": "string", "minLength": 1, "maxLength": 500 },
-              "max_results": { "type": "integer", "minimum": 1, "maximum": 100 }
+              "max_results": { "type": "integer", "minimum": 1, "maximum": 100 },
+              "also_send": {
+                "description": "Fields to send for this query's results besides message_id and from (always sent).",
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "enum": ["subject", "date"] }
+              }
             }
           }
         },
         "fields": {
-          "description": "The only fields the agent may pass on. Bodies and snippets are never requested.",
+          "description": "The only fields the agent may pass on: message_id and from always, subject and date when a query lists them in also_send. Bodies and snippets are never requested.",
           "const": ["message_id", "from", "subject", "date"]
         },
         "ingest_with": { "$ref": "#/$defs/command" }

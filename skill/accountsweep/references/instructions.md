@@ -18,30 +18,37 @@
 
 ```json
 {"schema":"accountsweep.next.v1","phase":"discover","do":"connector_read","connector":"gmail",
- "queries":[{"id":"signups","q":"subject:(\"welcome to\" OR ...)","max_results":60}, ...],
+ "queries":[{"id":"google_alerts","q":"from:(no-reply@accounts.google.com OR ...)","max_results":60,"also_send":["subject"]},
+            {"id":"signups","q":"subject:(\"welcome to\" OR ...)","max_results":60}, ...],
  "fields":["message_id","from","subject","date"],
  "ingest_with":["accountsweep","ingest","--kind","gmail_headers"],
- "say":"Run each search with your Gmail connector. ..."}
+ "say":"Run each search with your Gmail connector, in order. ..."}
 ```
 
 For **each** query, in order:
 
-1. Search Gmail with `q`, asking for at most `max_results` messages.
-2. Build one JSON object, using only the four fields per message:
+1. Search Gmail with `q`, asking for at most `max_results` messages. Use only what the search returns. **Don't open or fetch individual messages**, not even to get a date.
+2. Build one JSON object. Each item has `message_id` and `from`, plus the fields in the query's `also_send` (if it has one):
    ```json
    {"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[
-     {"message_id":"<abc@shop.example>","from":"Example Shop <no-reply@shop.example>",
-      "subject":"Welcome to Example Shop","date":"Tue, 02 Mar 2021 10:00:00 +0000"}
+     {"message_id":"18c2f3a4b5d6e7f8","from":"Example Shop <no-reply@shop.example>"}
    ]}
    ```
-   - `message_id`: the message's id from your connector (any stable id is fine).
+   ```json
+   {"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"google_alerts","items":[
+     {"message_id":"18c2f3a4b5d6e7f9","from":"Google <no-reply@accounts.google.com>",
+      "subject":"Example Notes was granted access to your Google Account"}
+   ]}
+   ```
+   - `message_id`: the message's id from your connector (any stable id is fine; the tool reads the day from Gmail ids).
    - `from`: the From header exactly as given.
-   - `date`: the date as given (RFC 2822, ISO 8601, or Unix milliseconds are all accepted).
+   - `subject`: only when the query's `also_send` lists it. The subject exactly as given.
+   - `date`: optional. Add it only if the search result already shows it (RFC 2822, ISO 8601, or Unix milliseconds are all accepted).
    - No results: `"items": []`. You still send it, so the tool knows the search ran.
 3. Pipe it to `ingest_with` (quoted heredoc; see SKILL.md). The reply looks like:
    ```json
    {"schema":"accountsweep.envelope.v1","command":"ingest","ok":true,
-    "data":{"query_id":"signups","received":5,"stored":4,"ignored_personal":1,"ignored_unparsed":0,"items_total":4,"queries_left":6},"warnings":[]}
+    "data":{"query_id":"signups","received":5,"stored":4,"ignored_personal":1,"ignored_unparsed":0,"ignored_no_subject":0,"items_total":4,"queries_left":6},"warnings":[]}
    ```
 4. After all queries, call `accountsweep next --agent` again.
 

@@ -6,11 +6,13 @@
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use time::{Date, OffsetDateTime};
 
-use crate::rules::{AlertKind, Category, Rules};
+use crate::rules::{AlertKind, AlertRule, Category, Rules};
 
-/// A parsed `From` header.
+/// A parsed `From` header. Kept in memory only, never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sender {
+    /// Lowercase local part (before `@`), used only to match alert senders.
+    pub local: String,
     /// Lowercase sender host (part after `@`).
     pub host: String,
     /// Display name, if any (cleaned).
@@ -56,12 +58,13 @@ pub fn parse_from(from: &str) -> Option<Sender> {
         }
         None => (None, from),
     };
-    let (_, host) = addr.trim().rsplit_once('@')?;
+    let (local, host) = addr.trim().rsplit_once('@')?;
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if !is_valid_host(&host) {
         return None;
     }
     Some(Sender {
+        local: local.trim().to_ascii_lowercase(),
         host,
         display_name: name.and_then(clean_name),
     })
@@ -86,19 +89,93 @@ pub fn registrable_domain(host: &str) -> String {
     psl::domain_str(host).unwrap_or(host).to_string()
 }
 
+/// Whether a display name says nothing about the site ("No-Reply",
+/// "Support", "Team"). Prefixes match whole words only, so a brand like
+/// "Informed" isn't mistaken for "Info".
 fn is_generic_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const GENERIC: [&str; 8] = [
+    const GENERIC_PREFIXES: [&str; 9] = [
         "no-reply",
         "noreply",
         "no reply",
         "do not reply",
         "donotreply",
         "notification",
+        "notifications",
         "info",
         "support",
     ];
-    GENERIC.iter().any(|g| lower == *g || lower.starts_with(g))
+    lower == "team"
+        || GENERIC_PREFIXES.iter().any(|g| {
+            lower
+                .strip_prefix(g)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+}
+
+/// Words brands put around their name in a display name, longest first.
+const NAME_PREFIXES: [&str; 1] = ["the "];
+const NAME_SUFFIXES: [&str; 10] = [
+    " customer success team",
+    " customer success",
+    " customer support",
+    " customer service",
+    " success team",
+    " support team",
+    " support",
+    " notifications",
+    " billing",
+    " team",
+];
+
+/// `name` without one known prefix or suffix (case-insensitive), or `None`
+/// if none matches or nothing would be left.
+fn strip_affix(name: &str) -> Option<&str> {
+    // ASCII lowercasing keeps byte offsets, and the affixes are ASCII, so
+    // the cut always falls on a character boundary of `name`.
+    let lower = name.to_ascii_lowercase();
+    if let Some(p) = NAME_PREFIXES
+        .iter()
+        .find(|p| lower.starts_with(*p) && name.len() > p.len())
+    {
+        return Some(name[p.len()..].trim());
+    }
+    NAME_SUFFIXES
+        .iter()
+        .find(|s| lower.ends_with(*s) && name.len() > s.len())
+        .map(|s| name[..name.len() - s.len()].trim())
+}
+
+fn alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// "Alex from Example" → "Example", but only when that part matches the
+/// sending domain, so a name like "Letters from Home" is left alone.
+fn brand_after_person<'a>(name: &'a str, domain: Option<&str>) -> Option<&'a str> {
+    let label = alnum_lower(domain?.split('.').next()?);
+    if label.len() < 3 {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    [" from ", " at "].iter().find_map(|sep| {
+        let brand = name[lower.find(sep)? + sep.len()..].trim();
+        let key = alnum_lower(brand);
+        (key.len() >= 3 && (key.contains(&label) || label.contains(&key))).then_some(brand)
+    })
+}
+
+/// The site name for a display name: without "The …", "… Team" and the
+/// like, or `None` when nothing meaningful is left.
+fn site_name(display: &str, domain: Option<&str>) -> Option<String> {
+    let mut name = brand_after_person(display, domain).unwrap_or(display);
+    while let Some(shorter) = strip_affix(name) {
+        name = shorter;
+    }
+    (!name.is_empty() && !is_generic_name(name)).then(|| name.to_string())
 }
 
 fn name_from_domain(domain: &str) -> String {
@@ -116,9 +193,12 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
     if rules.senders.freemail.contains(&registrable) {
         return SenderClass::Personal;
     }
-    let display = sender.display_name.clone().filter(|n| !is_generic_name(n));
     if rules.senders.relays.contains(&registrable) {
-        return match display {
+        return match sender
+            .display_name
+            .as_deref()
+            .and_then(|n| site_name(n, None))
+        {
             Some(site) => SenderClass::Site { domain: None, site },
             None => SenderClass::Personal,
         };
@@ -129,7 +209,11 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
         .get(&registrable)
         .cloned()
         .unwrap_or(registrable);
-    let site = display.unwrap_or_else(|| name_from_domain(&domain));
+    let site = sender
+        .display_name
+        .as_deref()
+        .and_then(|n| site_name(n, Some(&domain)))
+        .unwrap_or_else(|| name_from_domain(&domain));
     SenderClass::Site {
         domain: Some(domain),
         site,
@@ -157,12 +241,20 @@ pub struct AlertMatch {
     pub label: Option<String>,
 }
 
-/// Recognise a security alert from its sender host and subject.
-pub fn match_alert(sender_host: &str, subject: &str, rules: &Rules) -> Option<AlertMatch> {
+fn rule_covers(rule: &AlertRule, sender: &Sender) -> bool {
+    rule.sender_host == sender.host
+        && rule
+            .sender_local
+            .as_ref()
+            .is_none_or(|local| *local == sender.local)
+}
+
+/// Recognise a security alert from its sender and subject.
+pub fn match_alert(sender: &Sender, subject: &str, rules: &Rules) -> Option<AlertMatch> {
     // ASCII lowercasing keeps byte offsets identical, so captures can be sliced
     // from the original subject (preserving the app name's case).
     let lower = subject.to_ascii_lowercase();
-    for rule in rules.alerts.iter().filter(|r| r.sender_host == sender_host) {
+    for rule in rules.alerts.iter().filter(|r| rule_covers(r, sender)) {
         let label = if let Some(suffix) = &rule.suffix {
             if !lower.ends_with(suffix.as_str()) {
                 continue;
@@ -188,6 +280,12 @@ pub fn match_alert(sender_host: &str, subject: &str, rules: &Rules) -> Option<Al
         });
     }
     None
+}
+
+/// Whether any alert rule covers this sender. Mail from these senders is
+/// classified by its subject, so it can't be placed without one.
+pub fn is_alert_sender(sender: &Sender, rules: &Rules) -> bool {
+    rules.alerts.iter().any(|r| rule_covers(r, sender))
 }
 
 /// Site domain of an alert provider.
@@ -228,6 +326,30 @@ pub fn parse_date(raw: &str) -> Option<Date> {
     None
 }
 
+/// Gmail launched on 2004-04-01 (Unix milliseconds). Ids that decode to an
+/// earlier time are not Gmail ids.
+const GMAIL_LAUNCH_MS: i64 = 1_080_777_600_000;
+
+/// The day encoded in a Gmail API message or thread id.
+///
+/// Gmail ids are 64-bit hex numbers whose upper bits hold the creation time
+/// in Unix milliseconds (`id >> 20`). Google doesn't document this, so only
+/// the day is used, and only when it is plausible: not before Gmail launched
+/// and not after tomorrow (relative to `today`). Imported mail carries its
+/// import time. Other ids (e.g. `<abc@shop.example>`) give `None`.
+pub fn date_from_gmail_id(id: &str, today: Date) -> Option<Date> {
+    let id = id.trim();
+    if !(15..=16).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ms = i64::try_from(u64::from_str_radix(id, 16).ok()? >> 20).ok()?;
+    if ms < GMAIL_LAUNCH_MS {
+        return None;
+    }
+    let date = OffsetDateTime::from_unix_timestamp(ms / 1000).ok()?.date();
+    (date <= today.next_day()?).then_some(date)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +364,7 @@ mod tests {
         assert_eq!(
             sender("Example Shop <no-reply@shop.example>"),
             Sender {
+                local: "no-reply".into(),
                 host: "shop.example".into(),
                 display_name: Some("Example Shop".into())
             }
@@ -295,6 +418,63 @@ mod tests {
         );
     }
 
+    fn site_of(from: &str) -> String {
+        match classify_sender(&sender(from), rules()) {
+            SenderClass::Site { site, .. } => site,
+            SenderClass::Personal => "<personal>".into(),
+        }
+    }
+
+    #[test]
+    fn cleans_site_names_from_display_names() {
+        assert_eq!(site_of("Example Team <hi@shop.example>"), "Example");
+        assert_eq!(site_of("Example Success Team <hi@shop.example>"), "Example");
+        assert_eq!(
+            site_of("Example Customer Success Team <hi@shop.example>"),
+            "Example"
+        );
+        assert_eq!(
+            site_of("The Example Game Team <hi@game.example>"),
+            "Example Game"
+        );
+        assert_eq!(site_of("example support <help@shop.example>"), "example");
+        assert_eq!(site_of("Example Shop <hi@shop.example>"), "Example Shop");
+        // Nothing left: name from the domain.
+        assert_eq!(site_of("Support Team <help@shop.example>"), "Shop");
+        assert_eq!(site_of("The Team <hi@shop.example>"), "Shop");
+        // Generic words match whole words only.
+        assert_eq!(
+            site_of("Informed Example <hi@informed.example>"),
+            "Informed Example"
+        );
+        assert_eq!(site_of("Notifications <hi@shop.example>"), "Shop");
+    }
+
+    #[test]
+    fn person_from_brand_keeps_the_brand_when_it_matches_the_domain() {
+        assert_eq!(
+            site_of("Alex from Example Notes <alex@mail.notes.example>"),
+            "Example Notes"
+        );
+        assert_eq!(
+            site_of("Sam at Example Shop <sam@shop.example>"),
+            "Example Shop"
+        );
+        assert_eq!(
+            site_of("Letters from Home <hi@letters.example>"),
+            "Letters from Home"
+        );
+    }
+
+    #[test]
+    fn relay_names_are_cleaned_too() {
+        assert_eq!(
+            site_of("The Example Game Team <bounce@em1.sendgrid.net>"),
+            "Example Game"
+        );
+        assert_eq!(site_of("Team <bounce@em1.sendgrid.net>"), "<personal>");
+    }
+
     #[test]
     fn categorises_subjects() {
         let r = rules();
@@ -316,8 +496,9 @@ mod tests {
     #[test]
     fn recognises_google_alerts_and_keeps_app_name_case() {
         let r = rules();
+        let google = sender("Google <no-reply@accounts.google.com>");
         let m = match_alert(
-            "accounts.google.com",
+            &google,
             "Example Notes was granted access to your Google Account",
             r,
         )
@@ -325,14 +506,32 @@ mod tests {
         assert_eq!(m.kind, AlertKind::ThirdPartyApp);
         assert_eq!(m.label.as_deref(), Some("Example Notes"));
 
-        let m = match_alert("accounts.google.com", "New sign-in on Windows", r).expect("matches");
+        let m = match_alert(&google, "New sign-in on Windows", r).expect("matches");
         assert_eq!(m.kind, AlertKind::SignIn);
         assert_eq!(m.label.as_deref(), Some("Windows"));
 
-        let m = match_alert("accounts.google.com", "Security alert", r).expect("matches");
+        let m = match_alert(&google, "Security alert", r).expect("matches");
         assert_eq!(m.label, None);
 
-        assert_eq!(match_alert("shop.example", "Security alert", r), None);
+        let shop = sender("Shop <security@shop.example>");
+        assert_eq!(match_alert(&shop, "Security alert", r), None);
+    }
+
+    #[test]
+    fn recognises_shared_account_data_notices_by_exact_sender() {
+        let r = rules();
+        let subject = "You shared some Google Account data with Example Planner";
+        let m = match_alert(&sender("Google <noreply-accounts@google.com>"), subject, r)
+            .expect("matches");
+        assert_eq!(m.kind, AlertKind::ThirdPartyApp);
+        assert_eq!(m.provider, "google");
+        assert_eq!(m.label.as_deref(), Some("Example Planner"));
+
+        // Other google.com senders are not alert senders.
+        let other = sender("Google Payments <payments-noreply@google.com>");
+        assert_eq!(match_alert(&other, subject, r), None);
+        assert!(!is_alert_sender(&other, r));
+        assert!(is_alert_sender(&sender("<noreply-accounts@google.com>"), r));
     }
 
     #[test]
@@ -349,5 +548,56 @@ mod tests {
         assert_eq!(parse_date("2024-08-14"), Some(d(2024, 8, 14)));
         assert_eq!(parse_date("1723627800000"), Some(d(2024, 8, 14)));
         assert_eq!(parse_date("yesterday"), None);
+    }
+
+    fn day(y: i32, m: u8, d: u8) -> Date {
+        Date::from_calendar_date(y, time::Month::try_from(m).expect("month"), d).expect("date")
+    }
+
+    /// A Gmail-style id for a Unix time in milliseconds.
+    fn gmail_id(ms: u64) -> String {
+        format!("{:x}", (ms << 20) | 0x5a3c1)
+    }
+
+    #[test]
+    fn reads_the_day_from_gmail_ids() {
+        let today = day(2026, 12, 5);
+        // 2025-06-01T10:00:00Z
+        assert_eq!(
+            date_from_gmail_id("1972aef11005a3c1", today),
+            Some(day(2025, 6, 1))
+        );
+        assert_eq!(
+            date_from_gmail_id(" 1972AEF11005A3C1 ", today),
+            Some(day(2025, 6, 1)),
+            "case and surrounding spaces don't matter"
+        );
+        // 2004-06-01: 15 hex digits.
+        let early = gmail_id(1_086_048_000_000);
+        assert_eq!(early.len(), 15);
+        assert_eq!(date_from_gmail_id(&early, today), Some(day(2004, 6, 1)));
+    }
+
+    #[test]
+    fn ignores_ids_that_are_not_plausible_gmail_ids() {
+        let today = day(2026, 12, 5);
+        assert_eq!(date_from_gmail_id("<b1@shop.example>", today), None);
+        assert_eq!(date_from_gmail_id("deadbeef", today), None);
+        assert_eq!(date_from_gmail_id("", today), None);
+        assert_eq!(date_from_gmail_id("1972aef11005a3c1ff", today), None);
+        // Before Gmail launched (2001).
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_000_000_000_000), today),
+            None
+        );
+        // In the future (2030), but tomorrow is fine (time zones).
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_893_456_000_000), today),
+            None
+        );
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_796_515_200_000), today),
+            Some(day(2026, 12, 6))
+        );
     }
 }

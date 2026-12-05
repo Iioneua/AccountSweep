@@ -99,7 +99,7 @@ fn full_basic_sweep_follows_the_state_machine() {
     let i = flow::next(&store).expect("next");
     assert_eq!(i.phase, Phase::Report);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 10 items"), "summary: {}", i.say());
+    assert!(i.say().contains("Found 11 items"), "summary: {}", i.say());
 }
 
 #[test]
@@ -133,27 +133,55 @@ fn grouping_and_classification_match_expectations() {
     let game = find("Example Game");
     assert_eq!(game.domain, None, "relay mail has no known domain");
 
-    assert_eq!(find("Example Stream").kind, AccountType::Subscription);
+    let stream = find("Example Stream");
+    assert_eq!(stream.kind, AccountType::Subscription);
+    assert_eq!(
+        stream.first_seen.as_deref(),
+        Some("2025-10-01"),
+        "date read from the Gmail id when none was sent"
+    );
     assert_eq!(find("Example News").kind, AccountType::Newsletter);
+    assert!(
+        accounts.iter().all(|a| !a.evidence.is_empty()),
+        "every item has at least one email behind it: {accounts:#?}"
+    );
 
     let apps: Vec<_> = accounts
         .iter()
         .filter(|a| a.kind == AccountType::ThirdPartyApp)
         .collect();
-    assert_eq!(apps.len(), 3, "{apps:#?}");
-    assert!(
+    assert_eq!(apps.len(), 4, "{apps:#?}");
+    let app = |label: &str| {
         apps.iter()
-            .any(|a| a.label.as_deref() == Some("Example Notes")
-                && a.provider.as_deref() == Some("google"))
+            .find(|a| a.label.as_deref() == Some(label) && a.provider.as_deref() == Some("google"))
+            .unwrap_or_else(|| panic!("missing app {label}: {apps:#?}"))
+    };
+    let notes_app = app("Example Notes");
+    assert_eq!(
+        (
+            notes_app.first_seen.as_deref(),
+            notes_app.last_seen.as_deref()
+        ),
+        (Some("2022-03-03"), Some("2024-02-02")),
+        "grant alert and shared-data notice are one item"
     );
+    let planner = app("Example Planner");
+    assert_eq!(planner.site, "Example Planner");
+    assert_eq!(planner.first_seen.as_deref(), Some("2023-05-20"));
     assert!(
         apps.iter()
             .any(|a| a.provider.as_deref() == Some("microsoft"))
     );
+    assert!(
+        accounts
+            .iter()
+            .all(|a| a.domain.as_deref() != Some("google.com") || a.provider.is_some()),
+        "no generic Google site item: {accounts:#?}"
+    );
 
     // Personal mail is never stored.
     assert!(accounts.iter().all(|a| !a.site.contains("Alice")));
-    assert_eq!(accounts.len(), 10);
+    assert_eq!(accounts.len(), 11);
 }
 
 #[test]
@@ -165,6 +193,88 @@ fn reingesting_the_same_messages_does_not_duplicate() {
     assert_eq!(first.ignored_personal, 1);
     assert_eq!(second.stored, 0);
     assert_eq!(first.items_total, second.items_total);
+}
+
+#[test]
+fn compact_items_need_only_message_id_and_sender() {
+    let (_home, store) = consented("compact");
+    let report =
+        ingest::ingest(&store, Kind::GmailHeaders, &sweep_file("billing")).expect("ingest");
+    assert_eq!(report.stored, 2);
+    let shop = store
+        .accounts()
+        .expect("accounts")
+        .into_iter()
+        .find(|a| a.site == "Example Shop")
+        .expect("shop");
+    assert_eq!(
+        shop.kind,
+        AccountType::Subscription,
+        "category from the query"
+    );
+    assert_eq!(shop.last_seen.as_deref(), Some("2025-06-01"));
+}
+
+#[test]
+fn alert_searches_must_send_subjects() {
+    let (_home, store) = consented("alert-subject");
+    let input = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"google_alerts","items":[
+        {"message_id":"1972aef11005a3c1","from":"Google <no-reply@accounts.google.com>","subject":"Security alert"},
+        {"message_id":"1999f36e9005a3c1","from":"Google <no-reply@accounts.google.com>"}]}"#;
+    let err = ingest::ingest(&store, Kind::GmailHeaders, input).expect_err("should fail");
+    assert_eq!(err.code(), ErrorCode::SchemaViolation);
+    assert!(err.to_string().contains("/items/1"), "{err}");
+    assert!(!err.to_string().contains("Security alert"), "{err}");
+    assert_eq!(store.summary().expect("summary").total, 0, "nothing stored");
+    assert!(
+        store.completed_queries().expect("runs").is_empty(),
+        "the search still counts as not run"
+    );
+}
+
+#[test]
+fn alert_mail_without_subject_from_other_searches_is_skipped() {
+    let (_home, store) = consented("alert-skip");
+    let report =
+        ingest::ingest(&store, Kind::GmailHeaders, &sweep_file("social_signins")).expect("ingest");
+    assert_eq!(report.ignored_no_subject, 1);
+    assert_eq!(report.stored, 0);
+    assert_eq!(store.summary().expect("summary").total, 0);
+}
+
+#[test]
+fn a_message_found_by_two_searches_counts_once() {
+    let (_home, store) = consented("two-searches");
+    let sighting = |account: &str, site: &str| store::NewSighting {
+        account_id: account.into(),
+        site: site.into(),
+        domain: Some("shop.example".into()),
+        kind: AccountType::Account,
+        label: None,
+        provider: None,
+        category: accountsweep_core::rules::Category::Welcome,
+        seen_on: Some("2024-01-01".into()),
+        sender_domain: "shop.example".into(),
+        message_hash: "same-message".into(),
+    };
+    assert_eq!(
+        store
+            .ingest_batch("signups", &[sighting("acc_000000000001", "First")])
+            .expect("1st"),
+        1
+    );
+    assert_eq!(
+        store
+            .ingest_batch("billing", &[sighting("acc_000000000002", "Second")])
+            .expect("2nd"),
+        0
+    );
+    let accounts = store.accounts().expect("accounts");
+    assert_eq!(
+        accounts.len(),
+        1,
+        "no empty item for the repeat: {accounts:#?}"
+    );
 }
 
 #[test]

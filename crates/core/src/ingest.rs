@@ -4,20 +4,24 @@
 //! such as `body` or `snippet` are rejected), and then reduced to the minimum:
 //! only the site, an email category, a date and a hash of the message id are
 //! stored. Subjects and sender addresses are never stored.
+//!
+//! Only `message_id` and `from` are always sent. A query asks for `subject`
+//! (or `date`) when it needs it; a missing date is read from the Gmail id.
 
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::classify::{
-    SenderClass, classify_sender, classify_subject, match_alert, parse_date, parse_from,
-    provider_domain, registrable_domain,
+    SenderClass, classify_sender, classify_subject, date_from_gmail_id, is_alert_sender,
+    match_alert, parse_date, parse_from, provider_domain, registrable_domain,
 };
 use crate::error::{Error, Result};
 use crate::flow::{self, CONSENT_KEY};
 use crate::model::{AccountType, account_id, sha256_hex};
 use crate::output::ErrorCode;
-use crate::rules::{AlertKind, Category, rules};
+use crate::rules::{AlertKind, Category, ExtraField, rules};
 use crate::schemas;
 use crate::store::{NewSighting, Store};
 
@@ -58,8 +62,19 @@ struct GmailHeaders {
 struct Header {
     message_id: String,
     from: String,
-    subject: String,
-    date: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+impl Header {
+    fn has(&self, field: ExtraField) -> bool {
+        match field {
+            ExtraField::Subject => self.subject.is_some(),
+            ExtraField::Date => self.date.is_some(),
+        }
+    }
 }
 
 /// What `ingest` did.
@@ -75,6 +90,9 @@ pub struct IngestReport {
     pub ignored_personal: u32,
     /// Messages whose sender could not be parsed, ignored.
     pub ignored_unparsed: u32,
+    /// Security-alert mail sent without a subject by a search that doesn't
+    /// ask for one, ignored (the alert searches cover it).
+    pub ignored_no_subject: u32,
     /// Items now known in total.
     pub items_total: u32,
     /// Queries the agent still has to run.
@@ -141,7 +159,7 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
         return Err(Error::coded(
             ErrorCode::SchemaViolation,
             format!(
-                "input does not match ingest-gmail-headers.v1 (only message_id, from, subject, date are accepted): {}",
+                "input does not match ingest-gmail-headers.v1 (message_id and from are required; only subject and date may be added): {}",
                 problems.join("; ")
             ),
         ));
@@ -163,6 +181,18 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             ),
         )
     })?;
+    for &field in &query.also_send {
+        if let Some(i) = batch.items.iter().position(|h| !h.has(field)) {
+            return Err(Error::coded(
+                ErrorCode::SchemaViolation,
+                format!(
+                    "query '{}' needs '{}' on every item (missing at '/items/{i}')",
+                    query.id,
+                    field.as_str()
+                ),
+            ));
+        }
+    }
 
     let mut report = IngestReport {
         query_id: batch.query_id.clone(),
@@ -170,21 +200,33 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
         stored: 0,
         ignored_personal: 0,
         ignored_unparsed: 0,
+        ignored_no_subject: 0,
         items_total: 0,
         queries_left: 0,
     };
 
+    let today = OffsetDateTime::now_utc().date();
     let mut sightings = Vec::with_capacity(batch.items.len());
     for h in &batch.items {
         let Some(sender) = parse_from(&h.from) else {
             report.ignored_unparsed += 1;
             continue;
         };
-        let seen_on = parse_date(&h.date).map(|d| d.to_string());
+        let subject = h.subject.as_deref();
+        if subject.is_none() && is_alert_sender(&sender, r) {
+            report.ignored_no_subject += 1;
+            continue;
+        }
+        let seen_on = h
+            .date
+            .as_deref()
+            .and_then(parse_date)
+            .or_else(|| date_from_gmail_id(&h.message_id, today))
+            .map(|d| d.to_string());
         let message_hash = sha256_hex(&h.message_id, 32);
         let sender_domain = registrable_domain(&sender.host);
 
-        if let Some(alert) = match_alert(&sender.host, &h.subject, r) {
+        if let Some(alert) = subject.and_then(|s| match_alert(&sender, s, r)) {
             let kind = match alert.kind {
                 AlertKind::ThirdPartyApp => AccountType::ThirdPartyApp,
                 AlertKind::SignIn => AccountType::SignIn,
@@ -224,10 +266,12 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
         match classify_sender(&sender, r) {
             SenderClass::Personal => report.ignored_personal += 1,
             SenderClass::Site { domain, site } => {
-                let category = classify_subject(&h.subject, r).unwrap_or(match query.category {
-                    Category::SecurityAlert => Category::Other,
-                    c => c,
-                });
+                let category = subject
+                    .and_then(|s| classify_subject(s, r))
+                    .unwrap_or(match query.category {
+                        Category::SecurityAlert => Category::Other,
+                        c => c,
+                    });
                 let key = match &domain {
                     Some(d) => format!("site|{d}"),
                     None => format!("site|relay:{}", site.to_lowercase()),

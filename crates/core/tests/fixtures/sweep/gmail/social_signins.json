@@ -1,5 +1,10 @@
 {
   "schema": "accountsweep.ingest.gmail_headers.v1",
   "query_id": "social_signins",
-  "items": []
+  "items": [
+    {
+      "message_id": "18d690bd6805a3c1",
+      "from": "Google <noreply-accounts@google.com>"
+    }
+  ]
 }
