@@ -485,6 +485,45 @@ mod tests {
         );
     }
 
+    /// Searches that match message text, not a subject or a sender, also
+    /// return the providers' own notices (Google's "You shared some Google
+    /// Account data" mail says "Sign in with Google"). Without a subject that
+    /// mail is skipped, so it would only use up result slots: the search must
+    /// leave every alert sender out.
+    #[test]
+    fn full_text_searches_leave_out_alert_senders() {
+        let r = Rules::parse(QUERIES_TOML, SENDERS_TOML, SUBJECTS_TOML).expect("valid rules");
+        let alert_senders: BTreeSet<String> = r
+            .alerts
+            .iter()
+            .map(|a| match &a.sender_local {
+                Some(local) => format!("{local}@{}", a.sender_host),
+                None => a.sender_host.clone(),
+            })
+            .collect();
+        let full_text = r.queries.iter().filter(|q| {
+            !q.also_send.contains(&ExtraField::Subject)
+                && !["subject:", "from:", "category:"]
+                    .iter()
+                    .any(|op| q.q.starts_with(op))
+        });
+        let mut checked = 0;
+        for q in full_text {
+            checked += 1;
+            let (_, excluded) =
+                q.q.rsplit_once(" -from:(")
+                    .unwrap_or_else(|| panic!("{}: no -from:(…) exclusion", q.id));
+            for sender in &alert_senders {
+                assert!(
+                    excluded.split([' ', ')']).any(|t| t == sender),
+                    "{} doesn't leave out {sender}",
+                    q.id
+                );
+            }
+        }
+        assert!(checked >= 1, "social_signins is a full-text search");
+    }
+
     #[test]
     fn rejects_out_of_range_max_results() {
         let queries = r#"

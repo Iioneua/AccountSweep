@@ -70,11 +70,14 @@ category = "subscription"
 max_results = 40
 q = 'subject:("your subscription" OR "subscription confirmed" OR "renewal" OR "free trial" OR "membership")'
 
+# Matches message text, so it would also return the providers' own notices
+# ("You shared some Google Account data with …" says "Sign in with Google").
+# The alert searches cover those, so this one leaves every alert sender out.
 [[query]]
 id = "social_signins"
 category = "welcome"
 max_results = 30
-q = '"Sign in with Google" OR "Sign in with Apple" OR "Log in with Facebook" OR "Continue with Google"'
+q = '("Sign in with Google" OR "Sign in with Apple" OR "Log in with Facebook" OR "Continue with Google") -from:(accounts.google.com OR noreply-accounts@google.com OR accountprotection.microsoft.com)'
 
 [[query]]
 id = "newsletter_platforms"
