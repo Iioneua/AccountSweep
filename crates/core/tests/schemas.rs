@@ -215,15 +215,18 @@ fn hosts_in(text: &str) -> Vec<(Option<String>, String)> {
 
 /// Real service domains fixtures may use to exercise specific rules:
 /// bulk-email relays (any subdomain), freemail providers (only with the
-/// obviously fake local parts below, so no real address can slip in), and
+/// obviously fake local parts below, so no real address can slip in),
+/// newsletter platforms (only with local parts starting with "example"), and
 /// exact automated sender addresses that alert rules match.
 fn is_allowed_test_address(local: Option<&str>, host: &str) -> bool {
     const RELAYS: [&str; 1] = ["sendgrid.net"];
     const FREEMAIL: [&str; 1] = ["gmail.com"];
     const FAKE_LOCAL_PARTS: [&str; 2] = ["alice", "bob"];
+    const PLATFORMS: [&str; 1] = ["substack.com"];
     const SERVICE_SENDERS: [(&str, &str); 1] = [("noreply-accounts", "google.com")];
     RELAYS.iter().any(|r| host.ends_with(&format!(".{r}")))
         || (FREEMAIL.contains(&host) && local.is_some_and(|l| FAKE_LOCAL_PARTS.contains(&l)))
+        || (PLATFORMS.contains(&host) && local.is_some_and(|l| l.starts_with("example")))
         || SERVICE_SENDERS
             .iter()
             .any(|(l, h)| host == *h && local == Some(*l))

@@ -12,15 +12,18 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::classify::match_key;
 use crate::error::Result;
-use crate::model::{Account, AccountType, site_confidence};
-use crate::rules::Category;
+use crate::model::{
+    Account, AccountType, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE, site_confidence,
+};
+use crate::rules::{Category, rules};
 
 /// Database file name inside the data folder.
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 3;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -63,6 +66,31 @@ CREATE TABLE query_runs (
     ran_at   TEXT NOT NULL
 ) STRICT;
 ";
+
+/// Rounds of discovery searches: how often each ran and what the last
+/// round brought, to decide whether another round is worth it.
+const MIGRATION_2: &str = "
+ALTER TABLE query_runs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE query_runs ADD COLUMN last_received INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE query_runs ADD COLUMN last_new_items INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Site items linked to a connected app of the same name: the provider the
+/// user signed in with there.
+const MIGRATION_3: &str = "
+ALTER TABLE accounts ADD COLUMN signed_in_with TEXT;
+";
+
+/// What is known about one search that ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryRun {
+    /// How many times its results were ingested.
+    pub rounds: u32,
+    /// Results received in the last round.
+    pub last_received: u32,
+    /// Items the last round created.
+    pub last_new_items: u32,
+}
 
 /// Default data folder: the user's local (non-roaming) app-data directory,
 /// e.g. `%LOCALAPPDATA%\AccountSweep\data` on Windows.
@@ -168,12 +196,15 @@ impl Store {
         let version: i32 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < 1 {
-            let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(MIGRATION_1)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+        for (target, sql) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+            if version < target {
+                let tx = self.conn.unchecked_transaction()?;
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", target)?;
+                tx.commit()?;
+            }
         }
+        debug_assert_eq!(SCHEMA_VERSION, 3, "add the new migration above");
         Ok(())
     }
 
@@ -218,21 +249,74 @@ impl Store {
 
     /// Ids of Gmail queries already ingested.
     pub fn completed_queries(&self) -> Result<BTreeSet<String>> {
-        let mut stmt = self.conn.prepare("SELECT query_id FROM query_runs")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        Ok(ids)
+        Ok(self.query_runs()?.into_keys().collect())
+    }
+
+    /// Gmail queries already ingested, with their round counts.
+    pub fn query_runs(&self) -> Result<BTreeMap<String, QueryRun>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT query_id, rounds, last_received, last_new_items FROM query_runs")?;
+        let runs = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    QueryRun {
+                        rounds: r.get(1)?,
+                        last_received: r.get(2)?,
+                        last_new_items: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+        Ok(runs)
+    }
+
+    /// Registrable sender domains seen so far: those with mail in one of the
+    /// `first` categories come first, then the rest; most frequent first
+    /// within each group.
+    pub fn sender_domains(&self, first: &[Category]) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_domain, category, COUNT(*) FROM sightings
+             WHERE sender_domain IS NOT NULL GROUP BY sender_domain, category",
+        )?;
+        // domain → (has mail in a `first` category, total mail)
+        let mut stats: BTreeMap<String, (bool, u32)> = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (domain, category, count) = row?;
+            let entry = stats.entry(domain).or_default();
+            entry.0 |= Category::parse(&category).is_some_and(|c| first.contains(&c));
+            entry.1 += count;
+        }
+        let mut domains: Vec<(String, (bool, u32))> = stats.into_iter().collect();
+        // Stable sort: ties stay in alphabetical order.
+        domains.sort_by_key(|(_, (preferred, count))| (!preferred, std::cmp::Reverse(*count)));
+        Ok(domains.into_iter().map(|(d, _)| d).collect())
     }
 
     /// Store a batch of sightings for one query in a single transaction.
+    /// `received` is how many results the agent sent (for round decisions).
     /// Returns how many sightings were new. A message already stored (e.g.
     /// found by an earlier search) is skipped, so it can't create an item.
-    pub fn ingest_batch(&self, query_id: &str, sightings: &[NewSighting]) -> Result<u32> {
+    pub fn ingest_batch(
+        &self,
+        query_id: &str,
+        received: u32,
+        sightings: &[NewSighting],
+    ) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
         let ts = now();
         let mut new = 0u32;
+        let mut new_items = 0u32;
         let mut touched = BTreeSet::new();
+        let mut new_app = false;
         for s in sightings {
             let known: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sightings WHERE source = 'gmail' AND message_hash = ?1)",
@@ -242,7 +326,7 @@ impl Store {
             if known {
                 continue;
             }
-            tx.execute(
+            new_items += u32::try_from(tx.execute(
                 "INSERT OR IGNORE INTO accounts
                    (id, site, domain, kind, label, provider, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -255,7 +339,8 @@ impl Store {
                     s.provider,
                     ts
                 ],
-            )?;
+            )?)
+            .unwrap_or(0);
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO sightings
                    (account_id, source, category, seen_on, sender_domain, message_hash)
@@ -271,15 +356,34 @@ impl Store {
             if inserted > 0 {
                 new += 1;
                 touched.insert(s.account_id.clone());
+                new_app |= s.kind == AccountType::ThirdPartyApp && s.label.is_some();
             }
         }
+        // A new named app may belong to a site found earlier: look at every
+        // site item again. Otherwise only the items this batch touched.
+        if new_app {
+            let mut stmt = tx.prepare("SELECT id FROM accounts WHERE provider IS NULL")?;
+            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                touched.insert(id?);
+            }
+        }
+        let apps = connected_apps(&tx)?;
         for id in &touched {
-            refresh_account(&tx, id, &ts)?;
+            refresh_account(&tx, id, &ts, &apps)?;
         }
         tx.execute(
-            "INSERT INTO query_runs (query_id, items, ran_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(query_id) DO UPDATE SET items = items + excluded.items, ran_at = excluded.ran_at",
-            params![query_id, u32::try_from(sightings.len()).unwrap_or(u32::MAX), ts],
+            "INSERT INTO query_runs (query_id, items, ran_at, rounds, last_received, last_new_items)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)
+             ON CONFLICT(query_id) DO UPDATE SET
+               items = items + excluded.items, ran_at = excluded.ran_at, rounds = rounds + 1,
+               last_received = excluded.last_received, last_new_items = excluded.last_new_items",
+            params![
+                query_id,
+                u32::try_from(sightings.len()).unwrap_or(u32::MAX),
+                ts,
+                received,
+                new_items
+            ],
         )?;
         tx.commit()?;
         Ok(new)
@@ -288,7 +392,8 @@ impl Store {
     /// All items, most confident first.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, site, domain, kind, label, provider, confidence, first_seen, last_seen, status
+            "SELECT id, site, domain, kind, label, provider, confidence, first_seen, last_seen, status,
+                    signed_in_with
              FROM accounts ORDER BY confidence DESC, site COLLATE NOCASE ASC, id ASC",
         )?;
         let rows = stmt
@@ -307,7 +412,8 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, site, domain, kind, label, provider, confidence, first_seen, last_seen, status
+                "SELECT id, site, domain, kind, label, provider, confidence, first_seen, last_seen, status,
+                    signed_in_with
                  FROM accounts WHERE id = ?1",
                 [id],
                 row_to_account,
@@ -362,16 +468,57 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         last_seen: r.get(8)?,
         evidence: BTreeMap::new(),
         status: r.get(9)?,
+        signed_in_with: r.get(10)?,
     })
 }
 
-/// Recompute type (site items), confidence and dates from sightings.
-fn refresh_account(tx: &rusqlite::Transaction<'_>, id: &str, ts: &str) -> Result<()> {
-    let (provider, label): (Option<String>, Option<String>) = tx.query_row(
-        "SELECT provider, label FROM accounts WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+/// Named connected apps: match key of the app name → provider.
+fn connected_apps(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<String, String>> {
+    let mut stmt = tx.prepare(
+        "SELECT label, provider FROM accounts
+         WHERE kind = 'third_party_app' AND provider IS NOT NULL AND label IS NOT NULL
+         ORDER BY id",
     )?;
+    let mut apps = BTreeMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (label, provider) = row?;
+        if let Some(key) = match_key(&label) {
+            apps.entry(key).or_insert(provider);
+        }
+    }
+    Ok(apps)
+}
+
+/// The provider a site item's user signed in with, when a connected app has
+/// the same name as the site or its domain. A publication on a newsletter
+/// platform is matched by its own name only, not the platform's.
+fn signed_in_with(
+    apps: &BTreeMap<String, String>,
+    site: &str,
+    domain: Option<&str>,
+) -> Option<String> {
+    let by_domain = domain
+        .filter(|d| !rules().senders.platforms.contains(*d))
+        .and_then(match_key);
+    [by_domain, match_key(site)]
+        .into_iter()
+        .flatten()
+        .find_map(|key| apps.get(&key).cloned())
+}
+
+/// Recompute type (site items), confidence and dates from sightings.
+fn refresh_account(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    ts: &str,
+    apps: &BTreeMap<String, String>,
+) -> Result<()> {
+    let (provider, label, site, domain): (Option<String>, Option<String>, String, Option<String>) =
+        tx.query_row(
+            "SELECT provider, label, site, domain FROM accounts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
     let categories: Vec<Category> = {
         let mut stmt =
             tx.prepare("SELECT DISTINCT category FROM sightings WHERE account_id = ?1")?;
@@ -386,17 +533,31 @@ fn refresh_account(tx: &rusqlite::Transaction<'_>, id: &str, ts: &str) -> Result
     )?;
     if provider.is_some() {
         // Alert items keep their type; a named app is stronger evidence.
-        let confidence = if label.is_some() { 85 } else { 50 };
+        let confidence = if label.is_some() {
+            NAMED_APP_CONFIDENCE
+        } else {
+            UNNAMED_ALERT_CONFIDENCE
+        };
         tx.execute(
             "UPDATE accounts SET confidence = ?2, first_seen = ?3, last_seen = ?4, updated_at = ?5 WHERE id = ?1",
             params![id, confidence, first, last, ts],
         )?;
     } else {
-        let kind = AccountType::from_categories(&categories);
-        let confidence = site_confidence(&categories);
+        let via = signed_in_with(apps, &site, domain.as_deref());
+        let mut kind = AccountType::from_categories(&categories);
+        let mut confidence = site_confidence(&categories);
+        if via.is_some() {
+            // Signing in with the provider there created an account,
+            // whatever mail the site sends now.
+            if kind == AccountType::Newsletter {
+                kind = AccountType::Account;
+            }
+            confidence = confidence.max(NAMED_APP_CONFIDENCE);
+        }
         tx.execute(
-            "UPDATE accounts SET kind = ?2, confidence = ?3, first_seen = ?4, last_seen = ?5, updated_at = ?6 WHERE id = ?1",
-            params![id, kind.as_str(), confidence, first, last, ts],
+            "UPDATE accounts SET kind = ?2, confidence = ?3, first_seen = ?4, last_seen = ?5,
+               signed_in_with = ?6, updated_at = ?7 WHERE id = ?1",
+            params![id, kind.as_str(), confidence, first, last, via, ts],
         )?;
     }
     Ok(())

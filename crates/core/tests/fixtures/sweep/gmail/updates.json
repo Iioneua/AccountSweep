@@ -1,0 +1,14 @@
+{
+  "schema": "accountsweep.ingest.gmail_headers.v1",
+  "query_id": "updates",
+  "items": [
+    {
+      "message_id": "198c6627cc02b7e1",
+      "from": "Example Bank <statements@bank.example>"
+    },
+    {
+      "message_id": "18b90c34c002b7e1",
+      "from": "The Example Cloud Team <noreply@cloud.example>"
+    }
+  ]
+}

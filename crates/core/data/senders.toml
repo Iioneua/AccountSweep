@@ -22,9 +22,106 @@ relays = [
   "sparkpostmail.com",
 ]
 
+# Newsletter platforms. Many publications send from the same platform domain,
+# so their mail is grouped by display name (one item per publication); the
+# item keeps the platform domain, since subscribing creates an account there.
+# The `newsletter_platforms` search in queries.toml covers these domains, so
+# discovery searches exclude them.
+platforms = [
+  "beehiiv.com", "buttondown.email", "ghost.io", "medium.com", "substack.com",
+]
+
 # Services that send mail from a different registrable domain than their site.
 [aliases]
+"atlassian.net" = "atlassian.com"
+"discordapp.com" = "discord.com"
+"dropboxmail.com" = "dropbox.com"
 "facebookmail.com" = "facebook.com"
+"hackerrankmail.com" = "hackerrank.com"
+"microsoftonline.com" = "microsoft.com"
+"notion.so" = "notion.com"
+"redditmail.com" = "reddit.com"
 "twitter.com" = "x.com"
 "youtube.com" = "google.com"
-"microsoftonline.com" = "microsoft.com"
+
+# Brand names a domain doesn't spell. Most mail found through an agent's
+# connector carries no display name, so the item name is built from the
+# domain: "github.com" would give "Github". Keys are site domains (after
+# aliases). Without an entry, the domain's first label is capitalised, and
+# labels of up to three letters are taken as acronyms ("esi.dz" → "ESI").
+# The name is also how connected apps are matched to sites, so keep it the
+# brand's usual name.
+[names]
+"1password.com" = "1Password"
+"aliexpress.com" = "AliExpress"
+"bestbuy.com" = "Best Buy"
+"booking.com" = "Booking.com"
+"box.com" = "Box"
+"buymeacoffee.com" = "Buy Me a Coffee"
+"capcut.com" = "CapCut"
+"chess.com" = "Chess.com"
+"clickup.com" = "ClickUp"
+"codechef.com" = "CodeChef"
+"deviantart.com" = "DeviantArt"
+"digitalocean.com" = "DigitalOcean"
+"doordash.com" = "DoorDash"
+"duckduckgo.com" = "DuckDuckGo"
+"ebay.com" = "eBay"
+"edx.org" = "edX"
+"elevenlabs.io" = "ElevenLabs"
+"epicgames.com" = "Epic Games"
+"expressvpn.com" = "ExpressVPN"
+"freecodecamp.org" = "freeCodeCamp"
+"geeksforgeeks.org" = "GeeksforGeeks"
+"github.com" = "GitHub"
+"gitlab.com" = "GitLab"
+"godaddy.com" = "GoDaddy"
+"gofundme.com" = "GoFundMe"
+"gomycode.co" = "GoMyCode"
+"hackerone.com" = "HackerOne"
+"hackerrank.com" = "HackerRank"
+"hackthebox.com" = "Hack The Box"
+"heygen.com" = "HeyGen"
+"hm.com" = "H&M"
+"hubspot.com" = "HubSpot"
+"huggingface.co" = "Hugging Face"
+"ikea.com" = "IKEA"
+"imdb.com" = "IMDb"
+"jetbrains.com" = "JetBrains"
+"khanacademy.org" = "Khan Academy"
+"ko-fi.com" = "Ko-fi"
+"lastpass.com" = "LastPass"
+"leetcode.com" = "LeetCode"
+"linkedin.com" = "LinkedIn"
+"mailerlite.com" = "MailerLite"
+"metamask.io" = "MetaMask"
+"myanimelist.net" = "MyAnimeList"
+"myfitnesspal.com" = "MyFitnessPal"
+"netacad.com" = "Cisco Networking Academy"
+"nordvpn.com" = "NordVPN"
+"npmjs.com" = "npm"
+"nvidia.com" = "NVIDIA"
+"nytimes.com" = "The New York Times"
+"openai.com" = "OpenAI"
+"paypal.com" = "PayPal"
+"playstation.com" = "PlayStation"
+"producthunt.com" = "Product Hunt"
+"quillbot.com" = "QuillBot"
+"researchgate.net" = "ResearchGate"
+"riotgames.com" = "Riot Games"
+"sky.com" = "Sky"
+"soundcloud.com" = "SoundCloud"
+"stackexchange.com" = "Stack Exchange"
+"stackoverflow.com" = "Stack Overflow"
+"steampowered.com" = "Steam"
+"surveymonkey.com" = "SurveyMonkey"
+"theguardian.com" = "The Guardian"
+"tiktok.com" = "TikTok"
+"tradingview.com" = "TradingView"
+"tryhackme.com" = "TryHackMe"
+"w3schools.com" = "W3Schools"
+"wechat.com" = "WeChat"
+"wetransfer.com" = "WeTransfer"
+"whatsapp.com" = "WhatsApp"
+"wix.com" = "Wix"
+"wordpress.com" = "WordPress"

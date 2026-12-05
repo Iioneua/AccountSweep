@@ -1,6 +1,6 @@
 ---
 name: accountsweep
-description: Find the online accounts, subscriptions and connected apps tied to the user's email address, using the local `accountsweep` tool plus your Gmail connector. Use when the user asks which accounts or services use their email, wants to clean up or audit old accounts, or asks whether their accounts were exposed in a breach.
+description: Find the online accounts, subscriptions, newsletters and connected apps tied to the user's email address, using the local `accountsweep` tool plus your Gmail connector. Use when the user asks which accounts, services or newsletters use their email, wants to clean up or audit old accounts, or asks whether their accounts were exposed in a breach.
 ---
 
 # AccountSweep
@@ -23,7 +23,7 @@ The local `accountsweep` tool runs the whole workflow. **You don't plan the swee
 | `do` | What you do |
 |---|---|
 | `ask_user` | Ask the user the `say` text (you may format it, never change its meaning). Wait for **their** answer. Then run `answer_with` with their answer appended (`yes`/`no`, or option `value`s joined by commas). |
-| `connector_read` | For each entry in `queries`, in order: search Gmail with `q` (at most `max_results` results), build the JSON shown in `say` with `message_id` and `from` for each result, plus the fields in that query's `also_send`, and pipe it on stdin to `ingest_with`. Send `"items": []` if nothing matched. **Use only what the search returns; never open or fetch single messages.** No Gmail connector? Run `accountsweep skip gmail`. |
+| `connector_read` | For each entry in `queries`, in order: search Gmail with `q` (at most `max_results` results), build the JSON shown in `say` with `message_id` and `from` for each result, plus the fields in that query's `also_send`, and pipe it on stdin to `ingest_with`. Send `"items": []` if nothing matched. **Use only what the search returns; never open or fetch single messages.** Copy `q` exactly, however long. More `connector_read`s may follow, sometimes with the same `id` and a longer `q` (senders already found are excluded): run each one as given, it is not a repeat. No Gmail connector? Run `accountsweep skip gmail`. |
 | `run` | Run `command` exactly as given (it always starts with `accountsweep`). |
 | `human_step` | Tell the user `say`, wait until they say they're done, then continue the loop. |
 | `say` | Relay `say` to the user, then continue the loop. |

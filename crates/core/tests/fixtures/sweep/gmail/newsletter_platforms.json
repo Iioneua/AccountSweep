@@ -1,0 +1,14 @@
+{
+  "schema": "accountsweep.ingest.gmail_headers.v1",
+  "query_id": "newsletter_platforms",
+  "items": [
+    {
+      "message_id": "18e276034002b7e1",
+      "from": "Example Weekly <exampleweekly@substack.com>"
+    },
+    {
+      "message_id": "19469d5b2002b7e1",
+      "from": "Example Letters <exampleletters@substack.com>"
+    }
+  ]
+}

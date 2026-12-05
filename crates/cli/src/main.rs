@@ -530,6 +530,14 @@ fn list_output(
     })
 }
 
+/// "with Google (see the connected app of the same name)".
+fn sign_in_note(provider: &str) -> &'static str {
+    match provider {
+        "microsoft" => "with Microsoft (see the connected app of the same name)",
+        _ => "with Google (see the connected app of the same name)",
+    }
+}
+
 fn human_account(a: &Account) -> String {
     let mut s = format!("{}  ({})\n", a.site, a.id);
     let mut line = |k: &str, v: Option<&str>| {
@@ -541,6 +549,7 @@ fn human_account(a: &Account) -> String {
     line("domain", a.domain.as_deref());
     line("label", a.label.as_deref());
     line("provider", a.provider.as_deref());
+    line("signed in", a.signed_in_with.as_deref().map(sign_in_note));
     line("confidence", Some(&a.confidence.to_string()));
     line("first seen", a.first_seen.as_deref());
     line("last seen", a.last_seen.as_deref());

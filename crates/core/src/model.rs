@@ -50,18 +50,31 @@ impl AccountType {
     }
 
     /// The type implied by a set of email categories (for site items).
+    /// Notifications suggest an account, but payments say more: a site with
+    /// receipts and notifications is a subscription.
     pub fn from_categories<'a>(categories: impl IntoIterator<Item = &'a Category>) -> Self {
         let mut best = AccountType::Newsletter;
         for c in categories {
             match c {
                 Category::Welcome | Category::PasswordReset => return AccountType::Account,
                 Category::Receipt | Category::Subscription => best = AccountType::Subscription,
+                Category::Notification if best == AccountType::Newsletter => {
+                    best = AccountType::Account;
+                }
                 _ => {}
             }
         }
         best
     }
 }
+
+/// Confidence of a connected app the provider names ("You shared some Google
+/// Account data with Example"). A site item with such an app is at least as
+/// sure: signing in with Google there created the account.
+pub const NAMED_APP_CONFIDENCE: u8 = 85;
+
+/// Confidence of a provider alert that names no app ("Security alert").
+pub const UNNAMED_ALERT_CONFIDENCE: u8 = 50;
 
 /// Confidence (0–100) that a site item is a real account, from its evidence.
 pub fn site_confidence<'a>(categories: impl IntoIterator<Item = &'a Category>) -> u8 {
@@ -73,6 +86,7 @@ pub fn site_confidence<'a>(categories: impl IntoIterator<Item = &'a Category>) -
             Category::Receipt => 80,
             Category::Subscription => 75,
             Category::SecurityAlert => 70,
+            Category::Notification => 60,
             Category::Other => 40,
             Category::Newsletter => 30,
         })
@@ -103,6 +117,11 @@ pub struct Account {
     pub label: Option<String>,
     /// Provider (`google`, `microsoft`) for connected apps and sign-ins.
     pub provider: Option<String>,
+    /// For a site: the provider the user signed in with there, when a
+    /// connected app of the same name was found. The app stays its own item
+    /// (its access is revoked at the provider, the account at the site).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in_with: Option<String>,
     /// Confidence 0–100.
     pub confidence: u8,
     /// Earliest evidence date (YYYY-MM-DD).
@@ -150,6 +169,19 @@ mod tests {
             AccountType::from_categories(&[Newsletter]),
             AccountType::Newsletter
         );
+        assert_eq!(
+            AccountType::from_categories(&[Newsletter, Notification]),
+            AccountType::Account
+        );
+        assert_eq!(
+            AccountType::from_categories(&[Notification, Receipt]),
+            AccountType::Subscription
+        );
+        assert_eq!(
+            AccountType::from_categories(&[Receipt, Notification]),
+            AccountType::Subscription
+        );
+        assert_eq!(site_confidence(&[Notification]), 60);
     }
 
     #[test]

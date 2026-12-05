@@ -101,7 +101,12 @@
             "required": ["id", "q", "max_results"],
             "properties": {
               "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,40}$" },
-              "q": { "type": "string", "minLength": 1, "maxLength": 500 },
+              "q": {
+                "description": "Gmail search syntax, to be run exactly as given. Discovery searches carry a long -from:(…) exclusion list.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1300
+              },
               "max_results": { "type": "integer", "minimum": 1, "maximum": 100 },
               "also_send": {
                 "description": "Fields to send for this query's results besides message_id and from (always sent).",

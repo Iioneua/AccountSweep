@@ -9,8 +9,10 @@
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::output::ErrorCode;
-use crate::rules::{ExtraField, Query, rules};
+use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::rules::{
+    Category, ExtraField, MAX_DISCOVERY_QUERY_LEN, Query, is_query_safe_domain, rules,
+};
 use crate::store::{Store, Summary};
 
 /// Answer key for the Basic-mode consent.
@@ -27,7 +29,7 @@ pub const NEXT_SCHEMA: &str = "accountsweep.next.v1";
 pub const GMAIL_FIELDS: [&str; 4] = ["message_id", "from", "subject", "date"];
 
 /// The consent text shown before anything is read.
-pub const CONSENT_TEXT: &str = "Before I start: in Basic mode I (your AI agent) will search your Gmail and read the sender, subject and date of matching emails (sign-ups, receipts, password resets, security alerts). That information passes through your AI provider. The AccountSweep tool runs on this computer, stores only a summary locally, and never sends your data to its authors. Do you agree?";
+pub const CONSENT_TEXT: &str = "Before I start: in Basic mode I (your AI agent) will search your Gmail and read the sender, subject and date of matching emails (sign-ups, receipts, password resets, security alerts, notifications and newsletters). That information passes through your AI provider. The AccountSweep tool runs on this computer, stores only a summary locally, and never sends your data to its authors. Do you agree?";
 
 /// Workflow phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,19 +164,137 @@ fn cmd(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Gmail queries not yet ingested, in pack order.
+/// Gmail queries still to run, in pack order: queries not yet run, and
+/// discovery queries whose last round filled `max_results` and still found
+/// new items (so another round, excluding those senders, is worth it).
 pub fn pending_queries(store: &Store) -> Result<Vec<&'static Query>> {
-    let done = store.completed_queries()?;
+    let runs = store.query_runs()?;
     Ok(rules()
         .queries
         .iter()
-        .filter(|q| !done.contains(&q.id))
+        .filter(|q| match runs.get(&q.id) {
+            None => true,
+            Some(run) => {
+                q.exclude_known
+                    && run.rounds < q.rounds
+                    && run.last_received >= q.max_results
+                    && run.last_new_items > 0
+            }
+        })
         .collect())
+}
+
+/// `q` restricted to senders not in `domains`: `(q) -from:(a OR b ...)`,
+/// with as many domains as fit in `max_len` (and never more than
+/// [`MAX_DISCOVERY_QUERY_LEN`]), in the order given. Domains that aren't
+/// plain `[a-z0-9.-]` names are skipped, so nothing from an email can change
+/// the query's meaning.
+pub fn exclude_senders(
+    q: &str,
+    domains: impl IntoIterator<Item = String>,
+    max_len: usize,
+) -> String {
+    let max_len = max_len.min(MAX_DISCOVERY_QUERY_LEN);
+    let mut out = format!("({q}) -from:(");
+    let start = out.len();
+    for d in domains {
+        if !is_query_safe_domain(&d) {
+            continue;
+        }
+        let sep = if out.len() > start { " OR " } else { "" };
+        if out.len() + sep.len() + d.len() + 1 > max_len {
+            continue;
+        }
+        out.push_str(sep);
+        out.push_str(&d);
+    }
+    if out.len() == start {
+        return q.to_string();
+    }
+    out.push(')');
+    out
+}
+
+/// A discovery query's text for this round, at most `max_len` characters.
+/// Excluded first: newsletter platforms (their own search covers them), then
+/// senders found by discovery searches (the same kind of search returns them
+/// again, so they must stay excluded round after round), then the other
+/// known senders; most frequent first within each group. Relays are never
+/// excluded: they carry many unrelated brands.
+fn discovery_q(query: &Query, store: &Store, max_len: usize) -> Result<String> {
+    let r = rules();
+    let s = &r.senders;
+    let discovery_categories: Vec<Category> = r
+        .queries
+        .iter()
+        .filter(|q| q.exclude_known)
+        .map(|q| q.category)
+        .collect();
+    let known = store
+        .sender_domains(&discovery_categories)?
+        .into_iter()
+        .filter(|d| !s.relays.contains(d) && !s.platforms.contains(d));
+    Ok(exclude_senders(
+        &query.q,
+        s.platforms.iter().cloned().chain(known),
+        max_len,
+    ))
+}
+
+const CONNECTOR_SAY: &str = "Run each search with your Gmail connector, in order. Use only what the search returns: never open or fetch single messages. For each search, pipe {\"schema\":\"accountsweep.ingest.gmail_headers.v1\",\"query_id\":<id>,\"items\":[...]} where each item has message_id and from, plus the fields in that query's also_send (add date only if the search showed it). Empty items list if nothing matched. More searches may follow, even with the same id: run each as given. No Gmail connector? Run `accountsweep skip gmail`.";
+
+/// Size of an instruction as one line of JSON (without the newline).
+fn line_len(instruction: &Instruction) -> usize {
+    serde_json::to_string(instruction).map_or(usize::MAX, |s| s.len())
+}
+
+/// The `connector_read` for the searches to run now. Plain queries come
+/// first, as many as fit in one agent output; discovery queries then come
+/// one at a time, so each excludes everything found before it, with as many
+/// exclusions as the output has room for.
+fn connector_read(pending: &[&Query], store: &Store) -> Result<Instruction> {
+    let build = |queries: Vec<QueryOut>| {
+        Instruction::new(
+            Phase::Discover,
+            Step::ConnectorRead {
+                connector: "gmail",
+                queries,
+                fields: GMAIL_FIELDS,
+                ingest_with: cmd(&["ingest", "--kind", "gmail_headers"]),
+                say: CONNECTOR_SAY.into(),
+            },
+        )
+    };
+    let mut queries: Vec<QueryOut> = pending
+        .iter()
+        .filter(|q| !q.exclude_known)
+        .map(|q| QueryOut::from(*q))
+        .collect();
+    if queries.is_empty()
+        && let Some(q) = pending.first()
+    {
+        // One line plus newline must stay within the agent output cap. The
+        // exclusions add only `[a-z0-9.-() ]` characters, which JSON doesn't
+        // escape, so each one costs exactly its length.
+        let base = line_len(&build(vec![QueryOut::from(*q)]));
+        let room = AGENT_OUTPUT_LIMIT.saturating_sub(base + 1);
+        queries.push(QueryOut {
+            q: discovery_q(q, store, q.q.len() + room)?,
+            ..QueryOut::from(*q)
+        });
+    }
+    loop {
+        let instruction = build(queries.clone());
+        if line_len(&instruction) < AGENT_OUTPUT_LIMIT || queries.len() <= 1 {
+            return Ok(instruction);
+        }
+        queries.pop();
+    }
 }
 
 const SOURCE_CHOICES: [Choice; 1] = [Choice {
     value: "gmail",
-    label: "My Gmail (sign-ups, receipts, password resets, security alerts)",
+    label: "My Gmail (sign-ups, receipts, password resets, security alerts, notifications, newsletters)",
 }];
 
 /// Compute the next instruction. Read-only.
@@ -220,16 +340,7 @@ pub fn next(store: &Store) -> Result<Instruction> {
     if gmail_selected && store.answer(GMAIL_SKIPPED_KEY)?.is_none() {
         let pending = pending_queries(store)?;
         if !pending.is_empty() {
-            return Ok(Instruction::new(
-                Phase::Discover,
-                Step::ConnectorRead {
-                    connector: "gmail",
-                    queries: pending.into_iter().map(QueryOut::from).collect(),
-                    fields: GMAIL_FIELDS,
-                    ingest_with: cmd(&["ingest", "--kind", "gmail_headers"]),
-                    say: "Run each search with your Gmail connector, in order. Use only what the search returns: never open or fetch single messages. For each search, pipe {\"schema\":\"accountsweep.ingest.gmail_headers.v1\",\"query_id\":<id>,\"items\":[...]} where each item has message_id and from, plus the fields in that query's also_send (add date only if the search showed it). Empty items list if nothing matched. No Gmail connector? Run `accountsweep skip gmail`.".into(),
-                },
-            ));
+            return connector_read(&pending, store);
         }
     }
 
