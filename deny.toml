@@ -15,6 +15,9 @@ ignore = []
 # Keep this list to licenses actually in use; adding one is a reviewed decision.
 allow = [
     "Apache-2.0",
+    # The TLS stack (rustls, aws-lc-rs): ISC and BSD-3-Clause are permissive.
+    "BSD-3-Clause",
+    "ISC",
     "MIT",
     "MIT-0",
     "Unicode-3.0",
@@ -23,8 +26,11 @@ allow = [
 confidence-threshold = 0.9
 
 # MPL-2.0 (file-level copyleft) is accepted only for these crates, used unmodified.
+# CDLA-Permissive-2.0 covers Mozilla's root certificate data, which the TLS
+# certificate verifier falls back on; it is a permissive data license.
 exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]
 
 [bans]

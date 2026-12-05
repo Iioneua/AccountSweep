@@ -9,6 +9,7 @@ pub mod error;
 pub mod flow;
 pub mod ingest;
 pub mod model;
+pub mod net;
 pub mod output;
 pub mod rules;
 pub mod schemas;

@@ -39,6 +39,8 @@ pub enum ErrorCode {
     Usage,
     /// The local database could not be read or written.
     Storage,
+    /// A download failed, or a host isn't on the network allow-list.
+    Network,
     /// An unexpected internal failure.
     Internal,
 }
@@ -58,6 +60,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "NOT_FOUND",
             ErrorCode::Usage => "USAGE",
             ErrorCode::Storage => "STORAGE",
+            ErrorCode::Network => "NETWORK",
             ErrorCode::Internal => "INTERNAL",
         }
     }
