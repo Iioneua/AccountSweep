@@ -226,13 +226,22 @@ impl Store {
     }
 
     /// Store a batch of sightings for one query in a single transaction.
-    /// Returns how many sightings were new.
+    /// Returns how many sightings were new. A message already stored (e.g.
+    /// found by an earlier search) is skipped, so it can't create an item.
     pub fn ingest_batch(&self, query_id: &str, sightings: &[NewSighting]) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
         let ts = now();
         let mut new = 0u32;
         let mut touched = BTreeSet::new();
         for s in sightings {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sightings WHERE source = 'gmail' AND message_hash = ?1)",
+                [&s.message_hash],
+                |r| r.get(0),
+            )?;
+            if known {
+                continue;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO accounts
                    (id, site, domain, kind, label, provider, created_at, updated_at)

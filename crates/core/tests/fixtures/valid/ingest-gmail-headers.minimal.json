@@ -1,0 +1,15 @@
+{
+  "schema": "accountsweep.ingest.gmail_headers.v1",
+  "query_id": "billing",
+  "items": [
+    {
+      "message_id": "1972aef11005a3c1",
+      "from": "Example Shop <orders@shop.example>"
+    },
+    {
+      "message_id": "1999f36e9005a3c1",
+      "from": "Example Stream <billing@stream.example>",
+      "subject": "Your receipt from Example Stream"
+    }
+  ]
+}

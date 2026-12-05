@@ -190,6 +190,12 @@ pub fn match_alert(sender_host: &str, subject: &str, rules: &Rules) -> Option<Al
     None
 }
 
+/// Whether any alert rule covers this sender. Mail from these senders is
+/// classified by its subject, so it can't be placed without one.
+pub fn is_alert_sender(sender_host: &str, rules: &Rules) -> bool {
+    rules.alerts.iter().any(|r| r.sender_host == sender_host)
+}
+
 /// Site domain of an alert provider.
 pub fn provider_domain(provider: &str) -> &'static str {
     match provider {
@@ -226,6 +232,30 @@ pub fn parse_date(raw: &str) -> Option<Date> {
             .map(|d| d.date());
     }
     None
+}
+
+/// Gmail launched on 2004-04-01 (Unix milliseconds). Ids that decode to an
+/// earlier time are not Gmail ids.
+const GMAIL_LAUNCH_MS: i64 = 1_080_777_600_000;
+
+/// The day encoded in a Gmail API message or thread id.
+///
+/// Gmail ids are 64-bit hex numbers whose upper bits hold the creation time
+/// in Unix milliseconds (`id >> 20`). Google doesn't document this, so only
+/// the day is used, and only when it is plausible: not before Gmail launched
+/// and not after tomorrow (relative to `today`). Imported mail carries its
+/// import time. Other ids (e.g. `<abc@shop.example>`) give `None`.
+pub fn date_from_gmail_id(id: &str, today: Date) -> Option<Date> {
+    let id = id.trim();
+    if !(15..=16).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ms = i64::try_from(u64::from_str_radix(id, 16).ok()? >> 20).ok()?;
+    if ms < GMAIL_LAUNCH_MS {
+        return None;
+    }
+    let date = OffsetDateTime::from_unix_timestamp(ms / 1000).ok()?.date();
+    (date <= today.next_day()?).then_some(date)
 }
 
 #[cfg(test)]
@@ -349,5 +379,56 @@ mod tests {
         assert_eq!(parse_date("2024-08-14"), Some(d(2024, 8, 14)));
         assert_eq!(parse_date("1723627800000"), Some(d(2024, 8, 14)));
         assert_eq!(parse_date("yesterday"), None);
+    }
+
+    fn day(y: i32, m: u8, d: u8) -> Date {
+        Date::from_calendar_date(y, time::Month::try_from(m).expect("month"), d).expect("date")
+    }
+
+    /// A Gmail-style id for a Unix time in milliseconds.
+    fn gmail_id(ms: u64) -> String {
+        format!("{:x}", (ms << 20) | 0x5a3c1)
+    }
+
+    #[test]
+    fn reads_the_day_from_gmail_ids() {
+        let today = day(2026, 12, 5);
+        // 2025-06-01T10:00:00Z
+        assert_eq!(
+            date_from_gmail_id("1972aef11005a3c1", today),
+            Some(day(2025, 6, 1))
+        );
+        assert_eq!(
+            date_from_gmail_id(" 1972AEF11005A3C1 ", today),
+            Some(day(2025, 6, 1)),
+            "case and surrounding spaces don't matter"
+        );
+        // 2004-06-01: 15 hex digits.
+        let early = gmail_id(1_086_048_000_000);
+        assert_eq!(early.len(), 15);
+        assert_eq!(date_from_gmail_id(&early, today), Some(day(2004, 6, 1)));
+    }
+
+    #[test]
+    fn ignores_ids_that_are_not_plausible_gmail_ids() {
+        let today = day(2026, 12, 5);
+        assert_eq!(date_from_gmail_id("<b1@shop.example>", today), None);
+        assert_eq!(date_from_gmail_id("deadbeef", today), None);
+        assert_eq!(date_from_gmail_id("", today), None);
+        assert_eq!(date_from_gmail_id("1972aef11005a3c1ff", today), None);
+        // Before Gmail launched (2001).
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_000_000_000_000), today),
+            None
+        );
+        // In the future (2030), but tomorrow is fine (time zones).
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_893_456_000_000), today),
+            None
+        );
+        assert_eq!(
+            date_from_gmail_id(&gmail_id(1_796_515_200_000), today),
+            Some(day(2026, 12, 6))
+        );
     }
 }

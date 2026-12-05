@@ -303,11 +303,12 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             let report = ingest::ingest(&store, kind, &input)?;
             Output::same(
                 format!(
-                    "Stored {} new of {} received ({} personal, {} unreadable ignored). {} items in total; {} searches left.",
+                    "Stored {} new of {} received (ignored: {} personal, {} unreadable, {} alerts without subject). {} items in total; {} searches left.",
                     report.stored,
                     report.received,
                     report.ignored_personal,
                     report.ignored_unparsed,
+                    report.ignored_no_subject,
                     report.items_total,
                     report.queries_left
                 ),

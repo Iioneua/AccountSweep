@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::output::ErrorCode;
-use crate::rules::{Query, rules};
+use crate::rules::{ExtraField, Query, rules};
 use crate::store::{Store, Summary};
 
 /// Answer key for the Basic-mode consent.
@@ -73,6 +73,9 @@ pub struct QueryOut {
     pub q: String,
     /// Result cap.
     pub max_results: u32,
+    /// Fields to send besides `message_id` and `from`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_send: Vec<ExtraField>,
 }
 
 impl From<&Query> for QueryOut {
@@ -81,6 +84,7 @@ impl From<&Query> for QueryOut {
             id: q.id.clone(),
             q: q.q.clone(),
             max_results: q.max_results,
+            also_send: q.also_send.clone(),
         }
     }
 }
@@ -223,7 +227,7 @@ pub fn next(store: &Store) -> Result<Instruction> {
                     queries: pending.into_iter().map(QueryOut::from).collect(),
                     fields: GMAIL_FIELDS,
                     ingest_with: cmd(&["ingest", "--kind", "gmail_headers"]),
-                    say: "Run each search with your Gmail connector. For each one, pipe {\"schema\":\"accountsweep.ingest.gmail_headers.v1\",\"query_id\":<id>,\"items\":[...]} with only the listed fields (an empty items list if nothing matched). No Gmail connector? Run `accountsweep skip gmail`.".into(),
+                    say: "Run each search with your Gmail connector, in order. Use only what the search returns: never open or fetch single messages. For each search, pipe {\"schema\":\"accountsweep.ingest.gmail_headers.v1\",\"query_id\":<id>,\"items\":[...]} where each item has message_id and from, plus the fields in that query's also_send (add date only if the search showed it). Empty items list if nothing matched. No Gmail connector? Run `accountsweep skip gmail`.".into(),
                 },
             ));
         }
