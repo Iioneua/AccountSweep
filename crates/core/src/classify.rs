@@ -89,19 +89,93 @@ pub fn registrable_domain(host: &str) -> String {
     psl::domain_str(host).unwrap_or(host).to_string()
 }
 
+/// Whether a display name says nothing about the site ("No-Reply",
+/// "Support", "Team"). Prefixes match whole words only, so a brand like
+/// "Informed" isn't mistaken for "Info".
 fn is_generic_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const GENERIC: [&str; 8] = [
+    const GENERIC_PREFIXES: [&str; 9] = [
         "no-reply",
         "noreply",
         "no reply",
         "do not reply",
         "donotreply",
         "notification",
+        "notifications",
         "info",
         "support",
     ];
-    GENERIC.iter().any(|g| lower == *g || lower.starts_with(g))
+    lower == "team"
+        || GENERIC_PREFIXES.iter().any(|g| {
+            lower
+                .strip_prefix(g)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+}
+
+/// Words brands put around their name in a display name, longest first.
+const NAME_PREFIXES: [&str; 1] = ["the "];
+const NAME_SUFFIXES: [&str; 10] = [
+    " customer success team",
+    " customer success",
+    " customer support",
+    " customer service",
+    " success team",
+    " support team",
+    " support",
+    " notifications",
+    " billing",
+    " team",
+];
+
+/// `name` without one known prefix or suffix (case-insensitive), or `None`
+/// if none matches or nothing would be left.
+fn strip_affix(name: &str) -> Option<&str> {
+    // ASCII lowercasing keeps byte offsets, and the affixes are ASCII, so
+    // the cut always falls on a character boundary of `name`.
+    let lower = name.to_ascii_lowercase();
+    if let Some(p) = NAME_PREFIXES
+        .iter()
+        .find(|p| lower.starts_with(*p) && name.len() > p.len())
+    {
+        return Some(name[p.len()..].trim());
+    }
+    NAME_SUFFIXES
+        .iter()
+        .find(|s| lower.ends_with(*s) && name.len() > s.len())
+        .map(|s| name[..name.len() - s.len()].trim())
+}
+
+fn alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// "Alex from Example" → "Example", but only when that part matches the
+/// sending domain, so a name like "Letters from Home" is left alone.
+fn brand_after_person<'a>(name: &'a str, domain: Option<&str>) -> Option<&'a str> {
+    let label = alnum_lower(domain?.split('.').next()?);
+    if label.len() < 3 {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    [" from ", " at "].iter().find_map(|sep| {
+        let brand = name[lower.find(sep)? + sep.len()..].trim();
+        let key = alnum_lower(brand);
+        (key.len() >= 3 && (key.contains(&label) || label.contains(&key))).then_some(brand)
+    })
+}
+
+/// The site name for a display name: without "The …", "… Team" and the
+/// like, or `None` when nothing meaningful is left.
+fn site_name(display: &str, domain: Option<&str>) -> Option<String> {
+    let mut name = brand_after_person(display, domain).unwrap_or(display);
+    while let Some(shorter) = strip_affix(name) {
+        name = shorter;
+    }
+    (!name.is_empty() && !is_generic_name(name)).then(|| name.to_string())
 }
 
 fn name_from_domain(domain: &str) -> String {
@@ -119,9 +193,12 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
     if rules.senders.freemail.contains(&registrable) {
         return SenderClass::Personal;
     }
-    let display = sender.display_name.clone().filter(|n| !is_generic_name(n));
     if rules.senders.relays.contains(&registrable) {
-        return match display {
+        return match sender
+            .display_name
+            .as_deref()
+            .and_then(|n| site_name(n, None))
+        {
             Some(site) => SenderClass::Site { domain: None, site },
             None => SenderClass::Personal,
         };
@@ -132,7 +209,11 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
         .get(&registrable)
         .cloned()
         .unwrap_or(registrable);
-    let site = display.unwrap_or_else(|| name_from_domain(&domain));
+    let site = sender
+        .display_name
+        .as_deref()
+        .and_then(|n| site_name(n, Some(&domain)))
+        .unwrap_or_else(|| name_from_domain(&domain));
     SenderClass::Site {
         domain: Some(domain),
         site,
@@ -335,6 +416,63 @@ mod tests {
             classify_sender(&sender("<bounce@em123.sendgrid.net>"), r),
             SenderClass::Personal
         );
+    }
+
+    fn site_of(from: &str) -> String {
+        match classify_sender(&sender(from), rules()) {
+            SenderClass::Site { site, .. } => site,
+            SenderClass::Personal => "<personal>".into(),
+        }
+    }
+
+    #[test]
+    fn cleans_site_names_from_display_names() {
+        assert_eq!(site_of("Example Team <hi@shop.example>"), "Example");
+        assert_eq!(site_of("Example Success Team <hi@shop.example>"), "Example");
+        assert_eq!(
+            site_of("Example Customer Success Team <hi@shop.example>"),
+            "Example"
+        );
+        assert_eq!(
+            site_of("The Example Game Team <hi@game.example>"),
+            "Example Game"
+        );
+        assert_eq!(site_of("example support <help@shop.example>"), "example");
+        assert_eq!(site_of("Example Shop <hi@shop.example>"), "Example Shop");
+        // Nothing left: name from the domain.
+        assert_eq!(site_of("Support Team <help@shop.example>"), "Shop");
+        assert_eq!(site_of("The Team <hi@shop.example>"), "Shop");
+        // Generic words match whole words only.
+        assert_eq!(
+            site_of("Informed Example <hi@informed.example>"),
+            "Informed Example"
+        );
+        assert_eq!(site_of("Notifications <hi@shop.example>"), "Shop");
+    }
+
+    #[test]
+    fn person_from_brand_keeps_the_brand_when_it_matches_the_domain() {
+        assert_eq!(
+            site_of("Alex from Example Notes <alex@mail.notes.example>"),
+            "Example Notes"
+        );
+        assert_eq!(
+            site_of("Sam at Example Shop <sam@shop.example>"),
+            "Example Shop"
+        );
+        assert_eq!(
+            site_of("Letters from Home <hi@letters.example>"),
+            "Letters from Home"
+        );
+    }
+
+    #[test]
+    fn relay_names_are_cleaned_too() {
+        assert_eq!(
+            site_of("The Example Game Team <bounce@em1.sendgrid.net>"),
+            "Example Game"
+        );
+        assert_eq!(site_of("Team <bounce@em1.sendgrid.net>"), "<personal>");
     }
 
     #[test]
