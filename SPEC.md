@@ -221,11 +221,14 @@ accountsweep purge                           # delete DB, config, keychain entri
 ## 8. Rules (code, not agent judgment)
 
 ### Gmail query pack (Basic)
-The tool owns the list of Gmail searches the agent runs (`connector_read`), so the agent never decides what to look for. It covers sign-ups, password resets, receipts and subscriptions, Google and Microsoft security alerts, and "Sign in with Google/Apple/Facebook" confirmations. Each query is capped (e.g. 100 results) to bound connector tokens. The query pack is a data file contributors can extend.
+The tool owns the list of Gmail searches the agent runs (`connector_read`), so the agent never decides what to look for. It covers sign-ups, password resets, receipts and subscriptions, Google and Microsoft security alerts, "Sign in with Google/Apple/Facebook" confirmations, newsletter platforms, Gmail's Updates (notifications) and newsletters (Promotions, Forums, "unsubscribe"). Each query is capped (e.g. 100 results) to bound connector tokens. The query pack is a data file contributors can extend.
+
+**Discovery searches** (Updates, newsletters) run last, one at a time, with `-from:(…)` excluding sender domains already found, so each page shows new senders. While a round fills its cap and still finds new items, the tool hands the same search out again with the longer exclusion list, up to a per-query number of rounds. Every query stays within 500 characters, and only plain `[a-z0-9.-]` domains are ever put into one.
 
 ### Grouping and classification
 - **Personal mail is ignored:** senders on a freemail list (gmail.com, outlook.com, …) are people, not services; their messages are never stored.
 - **Bulk-email relays** (SendGrid, Mailgun, Amazon SES, …) are grouped by the sender's display name, with the domain left unknown.
+- **Newsletter platforms** (Substack, Beehiiv, Ghost, Medium, Buttondown) are grouped per publication by display name; the item keeps the platform domain.
 - **Stored per email:** site, category, date (day only), registrable sender domain, and a SHA-256 hash of the message id for de-duplication. Never the subject, the sender address or the message id itself.
 - Sender domain → registrable domain via the PSL, then an alias table (e.g. `accounts.google.com` → Google; email-service relay domains → the brand from the display name).
 - Subject keyword categories:
