@@ -9,6 +9,14 @@
     {
       "message_id": "19469d5b2002b7e1",
       "from": "Example Letters <exampleletters@substack.com>"
+    },
+    {
+      "message_id": "19469d5b2003b7e1",
+      "from": "exampleweekly@substack.com"
+    },
+    {
+      "message_id": "18e276034003b7e1",
+      "from": "exampledigest@substack.com"
     }
   ]
 }

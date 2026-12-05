@@ -31,6 +31,12 @@ platforms = [
   "beehiiv.com", "buttondown.email", "ghost.io", "medium.com", "substack.com",
 ]
 
+# Platforms that send each publication's mail from its own address
+# (`<publication>@substack.com`). That address names the publication when the
+# mail has no display name, and keeps all its mail in one item. Each one must
+# be in `platforms`.
+named_by_address = ["substack.com"]
+
 # Services that send mail from a different registrable domain than their site.
 [aliases]
 "atlassian.net" = "atlassian.com"

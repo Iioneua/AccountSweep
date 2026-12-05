@@ -103,7 +103,7 @@ fn full_basic_sweep_follows_the_state_machine() {
     let i = flow::next(&store).expect("next");
     assert_eq!(i.phase, Phase::Report);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 17 items"), "summary: {}", i.say());
+    assert!(i.say().contains("Found 18 items"), "summary: {}", i.say());
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's
@@ -496,11 +496,17 @@ fn grouping_and_classification_match_expectations() {
     );
 
     // Newsletter platforms: one item per publication, platform domain kept.
-    for name in ["Example Weekly", "Example Letters"] {
+    // A bare address names its publication, and the same publication's
+    // mail with and without a display name stays one item.
+    for name in ["Example Weekly", "Example Letters", "Exampledigest"] {
         let publication = find(name);
         assert_eq!(publication.domain.as_deref(), Some("substack.com"));
         assert_eq!(publication.kind, AccountType::Newsletter);
     }
+    assert!(
+        accounts.iter().all(|a| a.site != "Exampleweekly"),
+        "Example Weekly's bare-address mail made its own item: {accounts:#?}"
+    );
     // Gmail "Updates": an account, with less confidence than a sign-up.
     let bank = find("Example Bank");
     assert_eq!((bank.kind, bank.confidence), (AccountType::Account, 60));
@@ -519,7 +525,7 @@ fn grouping_and_classification_match_expectations() {
 
     // Personal mail is never stored.
     assert!(accounts.iter().all(|a| !a.site.contains("Alice")));
-    assert_eq!(accounts.len(), 17);
+    assert_eq!(accounts.len(), 18);
 }
 
 #[test]
