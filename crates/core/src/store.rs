@@ -263,16 +263,33 @@ impl Store {
         Ok(runs)
     }
 
-    /// Registrable sender domains seen so far, most frequent first.
-    pub fn sender_domains(&self) -> Result<Vec<String>> {
+    /// Registrable sender domains seen so far: those with mail in one of the
+    /// `first` categories come first, then the rest; most frequent first
+    /// within each group.
+    pub fn sender_domains(&self, first: &[Category]) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT sender_domain FROM sightings WHERE sender_domain IS NOT NULL
-             GROUP BY sender_domain ORDER BY COUNT(*) DESC, sender_domain ASC",
+            "SELECT sender_domain, category, COUNT(*) FROM sightings
+             WHERE sender_domain IS NOT NULL GROUP BY sender_domain, category",
         )?;
-        let domains = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(domains)
+        // domain → (has mail in a `first` category, total mail)
+        let mut stats: BTreeMap<String, (bool, u32)> = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (domain, category, count) = row?;
+            let entry = stats.entry(domain).or_default();
+            entry.0 |= Category::parse(&category).is_some_and(|c| first.contains(&c));
+            entry.1 += count;
+        }
+        let mut domains: Vec<(String, (bool, u32))> = stats.into_iter().collect();
+        // Stable sort: ties stay in alphabetical order.
+        domains.sort_by_key(|(_, (preferred, count))| (!preferred, std::cmp::Reverse(*count)));
+        Ok(domains.into_iter().map(|(d, _)| d).collect())
     }
 
     /// Store a batch of sightings for one query in a single transaction.

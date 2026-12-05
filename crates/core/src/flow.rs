@@ -10,7 +10,9 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
-use crate::rules::{ExtraField, MAX_QUERY_LEN, Query, is_query_safe_domain, rules};
+use crate::rules::{
+    Category, ExtraField, MAX_DISCOVERY_QUERY_LEN, Query, is_query_safe_domain, rules,
+};
 use crate::store::{Store, Summary};
 
 /// Answer key for the Basic-mode consent.
@@ -183,10 +185,16 @@ pub fn pending_queries(store: &Store) -> Result<Vec<&'static Query>> {
 }
 
 /// `q` restricted to senders not in `domains`: `(q) -from:(a OR b ...)`,
-/// with as many domains as fit in [`MAX_QUERY_LEN`], in the order given.
-/// Domains that aren't plain `[a-z0-9.-]` names are skipped, so nothing from
-/// an email can change the query's meaning.
-pub fn exclude_senders(q: &str, domains: impl IntoIterator<Item = String>) -> String {
+/// with as many domains as fit in `max_len` (and never more than
+/// [`MAX_DISCOVERY_QUERY_LEN`]), in the order given. Domains that aren't
+/// plain `[a-z0-9.-]` names are skipped, so nothing from an email can change
+/// the query's meaning.
+pub fn exclude_senders(
+    q: &str,
+    domains: impl IntoIterator<Item = String>,
+    max_len: usize,
+) -> String {
+    let max_len = max_len.min(MAX_DISCOVERY_QUERY_LEN);
     let mut out = format!("({q}) -from:(");
     let start = out.len();
     for d in domains {
@@ -194,7 +202,7 @@ pub fn exclude_senders(q: &str, domains: impl IntoIterator<Item = String>) -> St
             continue;
         }
         let sep = if out.len() > start { " OR " } else { "" };
-        if out.len() + sep.len() + d.len() + 1 > MAX_QUERY_LEN {
+        if out.len() + sep.len() + d.len() + 1 > max_len {
             continue;
         }
         out.push_str(sep);
@@ -207,40 +215,44 @@ pub fn exclude_senders(q: &str, domains: impl IntoIterator<Item = String>) -> St
     out
 }
 
-/// A discovery query's text for this round: newsletter platforms first
-/// (their own search covers them), then known sender domains, most frequent
-/// first. Relays are never excluded: they carry many unrelated brands.
-fn discovery_q(query: &Query, store: &Store) -> Result<String> {
-    let s = &rules().senders;
+/// A discovery query's text for this round, at most `max_len` characters.
+/// Excluded first: newsletter platforms (their own search covers them), then
+/// senders found by discovery searches (the same kind of search returns them
+/// again, so they must stay excluded round after round), then the other
+/// known senders; most frequent first within each group. Relays are never
+/// excluded: they carry many unrelated brands.
+fn discovery_q(query: &Query, store: &Store, max_len: usize) -> Result<String> {
+    let r = rules();
+    let s = &r.senders;
+    let discovery_categories: Vec<Category> = r
+        .queries
+        .iter()
+        .filter(|q| q.exclude_known)
+        .map(|q| q.category)
+        .collect();
     let known = store
-        .sender_domains()?
+        .sender_domains(&discovery_categories)?
         .into_iter()
         .filter(|d| !s.relays.contains(d) && !s.platforms.contains(d));
     Ok(exclude_senders(
         &query.q,
         s.platforms.iter().cloned().chain(known),
+        max_len,
     ))
 }
 
 const CONNECTOR_SAY: &str = "Run each search with your Gmail connector, in order. Use only what the search returns: never open or fetch single messages. For each search, pipe {\"schema\":\"accountsweep.ingest.gmail_headers.v1\",\"query_id\":<id>,\"items\":[...]} where each item has message_id and from, plus the fields in that query's also_send (add date only if the search showed it). Empty items list if nothing matched. More searches may follow, even with the same id: run each as given. No Gmail connector? Run `accountsweep skip gmail`.";
 
+/// Size of an instruction as one line of JSON (without the newline).
+fn line_len(instruction: &Instruction) -> usize {
+    serde_json::to_string(instruction).map_or(usize::MAX, |s| s.len())
+}
+
 /// The `connector_read` for the searches to run now. Plain queries come
 /// first, as many as fit in one agent output; discovery queries then come
-/// one at a time, so each excludes everything found before it.
+/// one at a time, so each excludes everything found before it, with as many
+/// exclusions as the output has room for.
 fn connector_read(pending: &[&Query], store: &Store) -> Result<Instruction> {
-    let mut queries: Vec<QueryOut> = pending
-        .iter()
-        .filter(|q| !q.exclude_known)
-        .map(|q| QueryOut::from(*q))
-        .collect();
-    if queries.is_empty()
-        && let Some(q) = pending.first()
-    {
-        queries.push(QueryOut {
-            q: discovery_q(q, store)?,
-            ..QueryOut::from(*q)
-        });
-    }
     let build = |queries: Vec<QueryOut>| {
         Instruction::new(
             Phase::Discover,
@@ -253,11 +265,27 @@ fn connector_read(pending: &[&Query], store: &Store) -> Result<Instruction> {
             },
         )
     };
+    let mut queries: Vec<QueryOut> = pending
+        .iter()
+        .filter(|q| !q.exclude_known)
+        .map(|q| QueryOut::from(*q))
+        .collect();
+    if queries.is_empty()
+        && let Some(q) = pending.first()
+    {
+        // One line plus newline must stay within the agent output cap. The
+        // exclusions add only `[a-z0-9.-() ]` characters, which JSON doesn't
+        // escape, so each one costs exactly its length.
+        let base = line_len(&build(vec![QueryOut::from(*q)]));
+        let room = AGENT_OUTPUT_LIMIT.saturating_sub(base + 1);
+        queries.push(QueryOut {
+            q: discovery_q(q, store, q.q.len() + room)?,
+            ..QueryOut::from(*q)
+        });
+    }
     loop {
         let instruction = build(queries.clone());
-        let size = serde_json::to_string(&instruction).map_or(0, |s| s.len());
-        // One line plus newline must stay within the agent output cap.
-        if size < AGENT_OUTPUT_LIMIT || queries.len() <= 1 {
+        if line_len(&instruction) < AGENT_OUTPUT_LIMIT || queries.len() <= 1 {
             return Ok(instruction);
         }
         queries.pop();

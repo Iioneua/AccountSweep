@@ -19,8 +19,10 @@
 #   exclude_known  optional (default false): a discovery search. It runs after
 #                all other searches, one at a time, and the tool appends
 #                `-from:(...)` with sender domains already found (newsletter
-#                platforms first, then the most frequent senders), so results
-#                show new senders. `q` must leave room: at most 300 characters.
+#                platforms first, then senders that discovery searches found,
+#                then the rest; most frequent first), as many as fit in one
+#                agent output, so results show new senders. `q` must leave
+#                room: at most 300 characters.
 #   rounds       optional (default 1, at most 5; more than 1 needs
 #                exclude_known): the tool hands the search out again, with the
 #                new senders excluded too, while a round fills `max_results`

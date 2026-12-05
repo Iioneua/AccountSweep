@@ -68,11 +68,17 @@ impl Category {
     }
 }
 
-/// Longest Gmail query the tool hands out (also the `next.v1` limit).
+/// Longest `q` of a query as written in `queries.toml`.
 pub const MAX_QUERY_LEN: usize = 500;
 
 /// Longest `q` of a query with `exclude_known`, leaving room for exclusions.
 pub const MAX_DISCOVERY_BASE_LEN: usize = 300;
+
+/// Longest Gmail query the tool hands out, exclusions included (also the
+/// `next.v1` limit). Gmail, through Claude's connector, accepted a
+/// 1,299-character query on 2026-12-05. In practice the 2 KB agent output
+/// cap keeps discovery queries shorter (about 1,100 characters).
+pub const MAX_DISCOVERY_QUERY_LEN: usize = 1300;
 
 /// Most rounds a discovery query may run.
 pub const MAX_ROUNDS: u32 = 5;

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use accountsweep_core::flow::{self, Phase, Step};
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
-use accountsweep_core::output::ErrorCode;
-use accountsweep_core::rules::{MAX_QUERY_LEN, rules};
+use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
 use serde_json::Value;
@@ -167,7 +167,7 @@ fn discovery_searches_exclude_senders_already_found() {
         "{}",
         updates.q
     );
-    assert!(updates.q.len() <= MAX_QUERY_LEN);
+    assert!(updates.q.len() <= MAX_DISCOVERY_QUERY_LEN);
     for excluded in [
         "substack.com",
         "shop.example",
@@ -243,18 +243,119 @@ fn a_short_or_stale_round_ends_the_search() {
 #[test]
 fn exclusions_never_exceed_the_query_limit() {
     let many: Vec<String> = (0..300).map(|i| format!("sender{i:03}.example")).collect();
-    let q = flow::exclude_senders("category:updates", many);
-    assert!(q.len() <= MAX_QUERY_LEN, "{}", q.len());
+    let q = flow::exclude_senders("category:updates", many.clone(), 600);
+    assert!(q.len() <= 600, "{}", q.len());
     assert!(q.ends_with(')'));
-    assert!(q.contains("sender000.example"), "most frequent first");
+    assert!(q.contains("sender000.example"), "the order given is kept");
+    let q = flow::exclude_senders("category:updates", many, usize::MAX);
+    assert!(q.len() <= MAX_DISCOVERY_QUERY_LEN, "{}", q.len());
 
     // Anything that isn't a plain domain is skipped.
     let q = flow::exclude_senders(
         "category:updates",
         vec!["evil.example) OR (in:anywhere".into(), "ok.example".into()],
+        500,
     );
     assert_eq!(q, "(category:updates) -from:(ok.example)");
-    assert_eq!(flow::exclude_senders("x", Vec::new()), "x");
+    assert_eq!(flow::exclude_senders("x", Vec::new(), 500), "x");
+}
+
+/// A page of `n` results from senders `<prefix>NN.example`, with message ids
+/// tagged `tag` (so the same senders can come back in another search).
+fn page(query_id: &str, prefix: &str, tag: &str, n: u32) -> String {
+    let items: Vec<String> = (0..n)
+        .map(|i| {
+            format!(r#"{{"message_id":"<{tag}{i}@{prefix}{i:02}.example>","from":"hi@{prefix}{i:02}.example"}}"#)
+        })
+        .collect();
+    format!(
+        r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"{query_id}","items":[{}]}}"#,
+        items.join(",")
+    )
+}
+
+fn discovery_instruction(store: &Store) -> (flow::Instruction, flow::QueryOut) {
+    let i = flow::next(store).expect("next");
+    assert_valid_instruction(&i);
+    let Step::ConnectorRead { queries, .. } = &i.step else {
+        panic!("expected connector_read, got {i:?}");
+    };
+    assert_eq!(queries.len(), 1, "discovery searches come one at a time");
+    let q = queries[0].clone();
+    (i, q)
+}
+
+#[test]
+fn discovery_queries_use_the_room_left_in_the_agent_output() {
+    let (_home, store) = consented("room");
+    // 100 senders: more than one agent output can hold.
+    ingest::ingest(&store, Kind::GmailHeaders, &page("signups", "su", "a", 60)).expect("signups");
+    ingest::ingest(&store, Kind::GmailHeaders, &page("billing", "bi", "b", 40)).expect("billing");
+    for q in rules()
+        .queries
+        .iter()
+        .filter(|q| !q.exclude_known && q.id != "signups" && q.id != "billing")
+    {
+        ingest::ingest(&store, Kind::GmailHeaders, &sweep_file(&q.id)).expect("ingest");
+    }
+
+    let (instruction, updates) = discovery_instruction(&store);
+    assert_eq!(updates.id, "updates");
+    let line = serde_json::to_string(&instruction).expect("json");
+    assert!(
+        line.len() < AGENT_OUTPUT_LIMIT,
+        "{} bytes with the newline must fit in {AGENT_OUTPUT_LIMIT}",
+        line.len() + 1
+    );
+    assert!(
+        updates.q.len() > 900,
+        "the exclusions fill the room: {} characters",
+        updates.q.len()
+    );
+    assert!(updates.q.len() <= MAX_DISCOVERY_QUERY_LEN);
+    assert!(
+        line.len() + 1 > AGENT_OUTPUT_LIMIT - 20,
+        "no room left unused: {} bytes",
+        line.len() + 1
+    );
+}
+
+#[test]
+fn senders_found_by_discovery_searches_stay_excluded() {
+    let (_home, store) = consented("stay-excluded");
+    // 60 sign-up senders seen twice each: more frequent than anything the
+    // discovery search finds, and more than the exclusions can hold.
+    ingest::ingest(&store, Kind::GmailHeaders, &page("signups", "su", "a", 60)).expect("signups");
+    ingest::ingest(&store, Kind::GmailHeaders, &page("billing", "su", "b", 40)).expect("billing");
+    for q in rules()
+        .queries
+        .iter()
+        .filter(|q| !q.exclude_known && q.id != "signups" && q.id != "billing")
+    {
+        ingest::ingest(&store, Kind::GmailHeaders, &sweep_file(&q.id)).expect("ingest");
+    }
+
+    // Round 1 of `updates` fills its page with new senders.
+    let max = rules().query("updates").expect("updates").max_results;
+    ingest::ingest(
+        &store,
+        Kind::GmailHeaders,
+        &page("updates", "upd", "c", max),
+    )
+    .expect("round 1");
+
+    // Round 2 must leave all of them out, or it would return them again.
+    let (_, round2) = discovery_instruction(&store);
+    assert_eq!(round2.id, "updates");
+    for i in 0..max {
+        let domain = format!("upd{i:02}.example");
+        assert!(round2.q.contains(&domain), "{domain} missing: {}", round2.q);
+    }
+    assert!(
+        !round2.q.contains("su59.example"),
+        "less likely senders give way when there is no room: {}",
+        round2.q
+    );
 }
 
 #[test]
