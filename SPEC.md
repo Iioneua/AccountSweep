@@ -168,7 +168,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **setup** | 🤖 checks `accountsweep --version`, installs it if missing (release download + checksum). Tool creates the DB, shows the disclaimer, then `ask_user` **consent**: what the AI provider will see in Basic, and that AccountSweep never receives it. Consent is recorded with a timestamp; no consent → the tool offers the Advanced paths or stops |
 | **sources** | `ask_user`: Gmail and/or connected apps & devices; news yes/no. One-line offer of Advanced options |
 | **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps: `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices. **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
-| **enrich** | `run accountsweep breaches` (catalog cached 24h; **[A]** per-email) → `run accountsweep news` (if opted in) → rules compute recommendations |
+| **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → `run accountsweep news` (if opted in) → rules compute recommendations |
 | **review** | `say` summary (counts + top 5 by risk) → `say` numbered list (site, type, recommendation, one-line reason; max 20 per page) → user replies with numbers and actions. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | Agent runs `accountsweep approve --chat "<user's reply>"`; the tool parses it and returns a read-back ("I will: log out of Dropbox, revoke 'XYZ' from Google… confirm?"); the user confirms; the tool records the approval. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
@@ -192,6 +192,7 @@ accountsweep scan gmail [--since] [--max]    # [Advanced] needs auth gmail
 accountsweep import <file> [--format bitwarden|chrome|csv]   # [Advanced]
 accountsweep ingest --kind <kind>            # stdin JSON from the agent (connector_read, browser_read); strict schema
 accountsweep breaches [--check-email]        # --check-email is [Advanced]
+accountsweep skip gmail|breaches             # go on without a source or step
 accountsweep news
 accountsweep list [filters] [--json|--agent] # [Advanced] filters (below)
 accountsweep show <id> | explain <id>
@@ -239,6 +240,13 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
   - `security_alert` → `third_party_app` / `sign_in`,
   - bulk-only senders → `newsletter`.
 - Subjects are matched in memory and only the category is stored, not the subject text.
+
+### Breach check
+- HIBP's public catalog is downloaded whole (no key, nothing about the user sent), cached 24 h, and matched locally by registrable domain; breach domains go through the same alias table as senders.
+- Entries that name no breached site are dropped: no domain, fabricated, spam lists, retired, malware, stealer logs.
+- Items without a domain (relay mail) are "not checked", never "no breach". Connected apps and sign-in alerts aren't matched: they are grants at Google or Microsoft, not accounts at a site.
+- Publications carry their platform's breaches (the subscription is an account there); summaries count sites, not items.
+- If the download fails, an older copy is used with a warning; with none, the step can be skipped.
 
 ### Recommendations (first match wins; each rule has a stable reason code)
 

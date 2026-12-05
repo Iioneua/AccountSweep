@@ -62,10 +62,10 @@ If the connector isn't available or the user declines, run `accountsweep skip gm
 ## run
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"enrich","do":"run","command":["accountsweep","breaches","--agent"]}
+{"schema":"accountsweep.next.v1","phase":"enrich","do":"run","command":["accountsweep","breaches","--agent"],"say":"Checking the sites found against Have I Been Pwned's public list of breaches. Only the list is downloaded; nothing about you is sent."}
 ```
 
-Run the argv exactly as given, then call `next` again.
+Tell the user `say` in a line, run the argv exactly as given, check `ok`, then call `next` again. The breach check downloads a public list (at most once a day) and matches it on this computer; it sends nothing about the user. If it fails with `NETWORK`, tell the user; only if they want to finish without it, run `accountsweep skip breaches --agent`.
 
 ## human_step
 

@@ -24,7 +24,7 @@ The local `accountsweep` tool runs the whole workflow. **You don't plan the swee
 |---|---|
 | `ask_user` | Ask the user the `say` text (you may format it, never change its meaning). Wait for **their** answer. Then run `answer_with` with their answer appended (`yes`/`no`, or option `value`s joined by commas). |
 | `connector_read` | For each entry in `queries`, in order: search Gmail with `q` (at most `max_results` results), build the JSON shown in `say` with `message_id` and `from` for each result, plus the fields in that query's `also_send`, and pipe it on stdin to `ingest_with`. Send `"items": []` if nothing matched. **Use only what the search returns; never open or fetch single messages.** Copy `q` exactly, however long. More `connector_read`s may follow, sometimes with the same `id` and a longer `q` (senders already found are excluded): run each one as given, it is not a repeat. No Gmail connector? Run `accountsweep skip gmail`. |
-| `run` | Run `command` exactly as given (it always starts with `accountsweep`). |
+| `run` | Tell the user `say` in a line, then run `command` exactly as given (it always starts with `accountsweep`). Check `ok`, then continue the loop. |
 | `human_step` | Tell the user `say`, wait until they say they're done, then continue the loop. |
 | `say` | Relay `say` to the user, then continue the loop. |
 | `browser_read`, `browser_act` | Not supported by this version of the skill. Tell the user and stop. |
@@ -66,4 +66,5 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 | `SCHEMA_VIOLATION` | You sent a field or shape that isn't allowed, or left out a field the query's `also_send` asks for. Rebuild the JSON as the message says and retry once. |
 | `UNKNOWN_QUERY` | Use the exact `id` values from the `connector_read` instruction. |
 | `INVALID_JSON`, `INPUT_TOO_LARGE` | Fix the JSON (one query per call, at most `max_results` items) and retry once. |
+| `NETWORK` | A download failed (e.g. the breach list). Tell the user the `message`. If they want to finish without it, run `accountsweep skip breaches --agent` (only when they say so), then continue the loop. |
 | anything else | Tell the user what failed (the `message`) and stop. |
