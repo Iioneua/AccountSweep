@@ -1,18 +1,22 @@
 //! Workflow + ingest tests against a real (temporary) database, using the fake
 //! Gmail sweep in `fixtures/sweep/gmail/`.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use accountsweep_core::flow::{self, Phase, Step};
+use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
+use accountsweep_core::net::Fetch;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
 use serde_json::Value;
+use time::{Duration, OffsetDateTime};
 
 /// A temporary data folder, removed on drop.
 struct TempHome(PathBuf);
@@ -100,10 +104,235 @@ fn full_basic_sweep_follows_the_state_machine() {
     let tail: Vec<&Vec<String>> = handed_out.iter().rev().take(discovery.len()).collect();
     assert!(tail.iter().all(|batch| batch.len() == 1), "{handed_out:?}");
 
+    // Then the breach check, run by the agent as a command.
     let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    let Step::Run { command, .. } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "breaches", "--agent"]);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+
+    let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
     assert_eq!(i.phase, Phase::Report);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 18 items"), "summary: {}", i.say());
+    let say = i.say();
+    assert!(say.contains("Found 18 items"), "summary: {say}");
+    assert!(
+        say.contains("2 of the 9 sites checked had a known breach"),
+        "{say}"
+    );
+    assert!(say.contains("2 items couldn't be checked"), "{say}");
+    assert!(!say.to_lowercase().contains("safe"), "{say}");
+}
+
+/// The recorded HIBP catalog in `fixtures/hibp/`.
+fn catalog_file() -> Vec<u8> {
+    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hibp/breaches.json"))
+        .expect("catalog fixture exists")
+}
+
+/// A stand-in for the network: answers every GET with recorded data (or an
+/// error) and counts the calls.
+struct Recorded {
+    body: Option<Vec<u8>>,
+    calls: Cell<u32>,
+}
+
+impl Recorded {
+    fn catalog() -> Self {
+        Recorded {
+            body: Some(catalog_file()),
+            calls: Cell::new(0),
+        }
+    }
+    fn offline() -> Self {
+        Recorded {
+            body: None,
+            calls: Cell::new(0),
+        }
+    }
+}
+
+impl Fetch for Recorded {
+    fn get(&self, url: &str) -> accountsweep_core::Result<Vec<u8>> {
+        self.calls.set(self.calls.get() + 1);
+        assert_eq!(url, hibp::CATALOG_URL);
+        self.body.clone().ok_or_else(|| {
+            accountsweep_core::Error::coded(
+                ErrorCode::Network,
+                "could not reach haveibeenpwned.com",
+            )
+        })
+    }
+}
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// A consented store holding the whole fixture sweep.
+fn swept(name: &str) -> (TempHome, Store) {
+    let (home, store) = consented(name);
+    run_gmail_searches(&store);
+    (home, store)
+}
+
+#[test]
+fn breach_check_matches_sites_by_domain() {
+    let (_home, store) = swept("breach-match");
+    let report = hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(report.downloaded);
+    assert_eq!(
+        (
+            report.counts.checked,
+            report.counts.not_checked,
+            report.counts.breached
+        ),
+        (9, 2, 2)
+    );
+
+    let accounts = store.accounts().expect("accounts");
+    let breached: Vec<(&str, Vec<&str>)> = accounts
+        .iter()
+        .filter(|a| !a.breaches.is_empty())
+        .map(|a| {
+            (
+                a.domain.as_deref().unwrap_or("-"),
+                a.breaches.iter().map(|b| b.name.as_str()).collect(),
+            )
+        })
+        .collect();
+    // Spam lists, fabricated breaches and entries without a site never
+    // match; neither do sites the user never used.
+    assert_eq!(
+        breached,
+        [
+            ("shop.example", vec!["ExampleShop"]),
+            ("stream.example", vec!["ExampleStream2019"])
+        ]
+    );
+    let shop = &accounts
+        .iter()
+        .find(|a| a.domain.as_deref() == Some("shop.example"))
+        .expect("shop")
+        .breaches[0];
+    assert_eq!(shop.breach_date, "2025-01-15");
+    assert!(shop.data_classes.contains(&"Passwords".to_string()));
+    // Connected apps and sign-in alerts are grants at Google or Microsoft,
+    // not site accounts: never matched, even by the provider's domain.
+    assert!(
+        accounts
+            .iter()
+            .filter(|a| a.provider.is_some())
+            .all(|a| a.breaches.is_empty())
+    );
+}
+
+#[test]
+fn publications_on_a_breached_platform_count_as_one_site() {
+    let (_home, store) = swept("breach-platform");
+    // A breach of the newsletter platform the fixture publications use.
+    let catalog = r#"[{"Name":"PlatformBreach","Title":"Platform","Domain":"substack.com","BreachDate":"2025-10-23","AddedDate":"2025-11-01T00:00:00Z","PwnCount":10,"DataClasses":["Email addresses"],"IsVerified":true}]"#;
+    let net = Recorded {
+        body: Some(catalog.as_bytes().to_vec()),
+        calls: Cell::new(0),
+    };
+    let report = hibp::check(&store, &net, now()).expect("check");
+    assert_eq!(report.counts.breached, 1, "one site, however many items");
+
+    // Each publication still shows it: subscribing made an account there.
+    let marked: Vec<String> = store
+        .accounts()
+        .expect("accounts")
+        .into_iter()
+        .filter(|a| !a.breaches.is_empty())
+        .map(|a| a.site)
+        .collect();
+    assert_eq!(marked.len(), 3, "{marked:?}");
+    assert!(marked.iter().any(|s| s == "Example Weekly"), "{marked:?}");
+}
+
+#[test]
+fn the_catalog_is_downloaded_at_most_once_a_day() {
+    let (_home, store) = swept("breach-cache");
+    let net = Recorded::catalog();
+    let t0 = now();
+    assert!(hibp::check(&store, &net, t0).expect("first").downloaded);
+    let again = hibp::check(&store, &net, t0 + Duration::hours(23)).expect("second");
+    assert!(!again.downloaded);
+    assert_eq!(
+        again.counts.breached, 2,
+        "matches come from the cached copy"
+    );
+    assert_eq!(net.calls.get(), 1);
+    assert!(
+        hibp::check(&store, &net, t0 + Duration::hours(25))
+            .expect("third")
+            .downloaded
+    );
+    assert_eq!(net.calls.get(), 2);
+}
+
+#[test]
+fn an_older_catalog_is_used_when_a_download_fails() {
+    let (_home, store) = swept("breach-stale");
+    let t0 = now();
+    hibp::check(&store, &Recorded::catalog(), t0).expect("first");
+    let report =
+        hibp::check(&store, &Recorded::offline(), t0 + Duration::days(3)).expect("stale copy");
+    assert!(!report.downloaded);
+    assert_eq!(report.counts.breached, 2);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("used the copy from"));
+}
+
+#[test]
+fn without_any_catalog_a_failed_download_can_be_skipped() {
+    let (_home, store) = swept("breach-offline");
+    let err = hibp::check(&store, &Recorded::offline(), now()).expect_err("no catalog");
+    assert_eq!(err.code(), ErrorCode::Network);
+    assert!(
+        err.to_string().contains("accountsweep skip breaches"),
+        "{err}"
+    );
+
+    // Still due, until the user skips it.
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    flow::skip(&store, "breaches").expect("skip");
+    let i = flow::next(&store).expect("next");
+    assert!(matches!(i.step, Step::Done { .. }));
+    assert!(
+        i.say().contains("The breach check was skipped."),
+        "{}",
+        i.say()
+    );
+}
+
+#[test]
+fn new_items_after_a_check_are_checked_again() {
+    let (_home, store) = swept("breach-recheck");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Done { .. }
+    ));
+
+    // The check has to be strictly older than the new item to be redone.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let page = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{"message_id":"18f0000000000001","from":"Example Unrelated <hi@unrelated.example>"}]}"#;
+    ingest::ingest(&store, Kind::GmailHeaders, page).expect("ingest");
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    let report = hibp::check(&store, &Recorded::catalog(), now()).expect("recheck");
+    assert_eq!(report.counts.breached, 3);
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's
@@ -234,9 +463,10 @@ fn a_short_or_stale_round_ends_the_search() {
     ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
     assert_eq!(connector_queries(&store)[0].id, "newsletters");
     ingest::ingest(&store, Kind::GmailHeaders, &page).expect("stale round 2");
+    // No more searches: the sweep moves on to the breach check.
     assert!(matches!(
         flow::next(&store).expect("next").step,
-        Step::Done { .. }
+        Step::Run { .. }
     ));
 }
 

@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use accountsweep_core::hibp;
 use accountsweep_core::output::AGENT_OUTPUT_LIMIT;
 use accountsweep_core::rules::rules;
 use accountsweep_core::schemas;
+use accountsweep_core::store::Store;
 use serde_json::Value;
 
 /// Total agent-facing output allowed for a full fixture sweep (SPEC §5),
@@ -85,6 +87,22 @@ fn single_line(out: &Output, schema: &str) -> Value {
     let value: Value = serde_json::from_str(lines[0]).expect("stdout is JSON");
     validate(schema, &value);
     value
+}
+
+/// Store the recorded HIBP catalog in `home`'s database, dated now.
+fn seed_catalog(home: &TempHome) {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/hibp/breaches.json"),
+    )
+    .expect("catalog fixture exists");
+    let catalog = hibp::parse_catalog(&bytes).expect("parses");
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formats");
+    Store::open(&home.0)
+        .expect("opens")
+        .replace_catalog(&catalog, &now)
+        .expect("stores");
 }
 
 fn sweep_file(query_id: &str) -> String {
@@ -173,12 +191,34 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let ids = s.run_searches(sweep_file);
     assert_eq!(ids.len(), rules().queries.len());
 
+    // The breach check: a recorded catalog, cached as if downloaded just
+    // now, so the command uses it and never touches the network.
+    seed_catalog(&s.home);
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "run");
+    assert_eq!(i["phase"], "enrich");
+    let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+    assert_eq!(command, ["accountsweep", "breaches", "--agent"]);
+    let report = s.call(&["breaches"], None);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["data"]["downloaded"], false);
+    assert_eq!(report["data"]["breached"], 2);
+
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
-    assert!(i["say"].as_str().expect("say").contains("Found 18 items"));
+    let say = i["say"].as_str().expect("say");
+    assert!(say.contains("Found 18 items"), "{say}");
+    assert!(say.contains("2 of the 9 sites checked"), "{say}");
 
     let list = s.call(&["list"], None);
     assert_eq!(list["data"]["total"], 18);
+    let breached = list["data"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["breaches"].as_u64().unwrap_or(0) > 0)
+        .count();
+    assert_eq!(breached, 2, "{list}");
 
     assert!(
         s.bytes <= TOKEN_BUDGET_BYTES,

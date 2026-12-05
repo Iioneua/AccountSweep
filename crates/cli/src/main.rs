@@ -10,8 +10,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use accountsweep_core::flow::{self, Instruction, Step};
+use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
-use accountsweep_core::model::Account;
+use accountsweep_core::model::{Account, Breach};
+use accountsweep_core::net::Https;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
 use accountsweep_core::store::{self, Store};
 use accountsweep_core::{Error, schemas};
@@ -53,9 +55,10 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a source the agent can't read (e.g. no Gmail connector).
+    /// Skip a step: `gmail` (no Gmail connector) or `breaches` (the breach
+    /// catalog can't be downloaded).
     Skip {
-        /// Source to skip: `gmail`.
+        /// Step to skip: `gmail` or `breaches`.
         source: String,
     },
     /// Read data the agent collected (JSON on stdin).
@@ -64,6 +67,9 @@ enum Command {
         #[arg(long)]
         kind: String,
     },
+    /// Check what was found against Have I Been Pwned's public list of
+    /// breaches (downloaded at most once a day; nothing about you is sent).
+    Breaches,
     /// List what was found.
     List {
         /// Show at most this many items (agent mode defaults to 20 and may
@@ -123,6 +129,7 @@ impl Command {
             Command::Answer { .. } => "answer",
             Command::Skip { .. } => "skip",
             Command::Ingest { .. } => "ingest",
+            Command::Breaches => "breaches",
             Command::List { .. } => "list",
             Command::Show { .. } => "show",
             Command::Consent { .. } => "consent",
@@ -257,6 +264,13 @@ struct CompactItem<'a> {
     conf: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen: Option<&'a str>,
+    /// Known breaches of the site (Have I Been Pwned).
+    #[serde(skip_serializing_if = "is_zero")]
+    breaches: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -323,6 +337,23 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 ),
                 &report,
             )
+        }
+        Command::Breaches => {
+            let store = open_store(cli)?;
+            let report = hibp::check(&store, &Https::new()?, time::OffsetDateTime::now_utc())?;
+            let c = &report.counts;
+            let mut human = format!(
+                "Checked {} sites against the breach catalog from {}: {} with a known breach, {} couldn't be checked (site unknown).",
+                c.checked, report.catalog_date, c.breached, c.not_checked
+            );
+            for w in &report.warnings {
+                human.push_str(&format!("\nNote: {w}"));
+            }
+            human.push_str(&format!(
+                "\nRun `accountsweep list` to see them. {}",
+                hibp::ATTRIBUTION
+            ));
+            Output::same(human, &report)
         }
         Command::List { limit, offset } => {
             let store = open_store(cli)?;
@@ -465,6 +496,7 @@ fn list_output(
                 kind: a.kind.as_str(),
                 conf: a.confidence,
                 last_seen: a.last_seen.as_deref(),
+                breaches: a.breaches.len(),
             })
             .collect();
         let more = rest.len() - shown;
@@ -500,19 +532,23 @@ fn list_output(
         ));
     } else {
         human.push_str(&format!(
-            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}\n",
-            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST"
+            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {}\n",
+            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST", "BREACHES"
         ));
         for a in &full {
             let site: String = a.site.chars().take(32).collect();
             human.push_str(&format!(
-                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}\n",
+                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {}\n",
                 a.id,
                 site,
                 a.kind.as_str(),
                 a.confidence,
                 a.first_seen.as_deref().unwrap_or("-"),
                 a.last_seen.as_deref().unwrap_or("-"),
+                match a.breaches.len() {
+                    0 => "-".to_string(),
+                    n => n.to_string(),
+                },
             ));
         }
         let after = rest.len() - full.len();
@@ -561,7 +597,25 @@ fn human_account(a: &Account) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     line("evidence", Some(&evidence));
+    for b in &a.breaches {
+        s.push_str(&format!("  {:<11} {}\n", "breach", breach_line(b)));
+    }
+    if !a.breaches.is_empty() {
+        s.push_str(&format!("  {}\n", hibp::ATTRIBUTION));
+    }
     s
+}
+
+/// "Example (2024-03-01, 1200 accounts): Email addresses, Passwords".
+fn breach_line(b: &Breach) -> String {
+    let verified = if b.verified { "" } else { ", unverified" };
+    format!(
+        "{} ({}, {} accounts{verified}): {}",
+        b.title,
+        b.breach_date,
+        b.pwn_count,
+        b.data_classes.join(", ")
+    )
 }
 
 fn human_instruction(i: &Instruction) -> String {
@@ -587,6 +641,9 @@ fn human_instruction(i: &Instruction) -> String {
             "Next step: your AI agent searches your Gmail with its connector ({} searches) and passes the results to `accountsweep ingest`.\nAsk your agent to continue the sweep, or run `accountsweep skip gmail` to skip Gmail.",
             queries.len()
         ),
+        Step::Run { command, say } => {
+            format!("{say}\n\nNext step: run `{}`.", command.join(" "))
+        }
         Step::Done { say } => say.clone(),
     }
 }

@@ -7,6 +7,7 @@
 pub mod classify;
 pub mod error;
 pub mod flow;
+pub mod hibp;
 pub mod ingest;
 pub mod model;
 pub mod net;

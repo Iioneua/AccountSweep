@@ -4,16 +4,18 @@
 //! looks at what is stored and returns exactly one instruction (`next.v1`).
 //! Answers, ingests and skips are what move the sweep forward.
 //!
-//! M1 covers: consent → sources → Gmail discovery → summary.
+//! So far: consent → sources → Gmail discovery → breach check → summary.
 
 use serde::Serialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Error, Result};
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use crate::rules::{
     Category, ExtraField, MAX_DISCOVERY_QUERY_LEN, Query, is_query_safe_domain, rules,
 };
-use crate::store::{Store, Summary};
+use crate::store::{BreachCounts, Store, Summary};
 
 /// Answer key for the Basic-mode consent.
 pub const CONSENT_KEY: &str = "consent";
@@ -21,6 +23,8 @@ pub const CONSENT_KEY: &str = "consent";
 pub const SOURCES_KEY: &str = "sources";
 /// Answer key recorded when the user or agent skips Gmail.
 pub const GMAIL_SKIPPED_KEY: &str = "gmail_skipped";
+/// Answer key recorded when the user skips the breach check.
+pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
 
 /// Value of the `schema` field in every instruction.
 pub const NEXT_SCHEMA: &str = "accountsweep.next.v1";
@@ -41,6 +45,8 @@ pub enum Phase {
     Sources,
     /// Reading sources.
     Discover,
+    /// Checking what was found (breaches).
+    Enrich,
     /// Final report.
     Report,
 }
@@ -95,6 +101,13 @@ impl From<&Query> for QueryOut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Step {
+    /// Run one `accountsweep` command, then call `next` again.
+    Run {
+        /// The command (argv).
+        command: Vec<String>,
+        /// What it does, for the user.
+        say: String,
+    },
     /// Ask the user a question prepared by the tool.
     AskUser {
         /// Answer key.
@@ -152,7 +165,10 @@ impl Instruction {
     /// The text to show the user, whatever the step type.
     pub fn say(&self) -> &str {
         match &self.step {
-            Step::AskUser { say, .. } | Step::ConnectorRead { say, .. } | Step::Done { say } => say,
+            Step::Run { say, .. }
+            | Step::AskUser { say, .. }
+            | Step::ConnectorRead { say, .. }
+            | Step::Done { say } => say,
         }
     }
 }
@@ -344,18 +360,91 @@ pub fn next(store: &Store) -> Result<Instruction> {
         }
     }
 
+    if breach_check_due(store)? {
+        return Ok(Instruction::new(
+            Phase::Enrich,
+            Step::Run {
+                command: cmd(&["breaches", "--agent"]),
+                say: BREACHES_SAY.into(),
+            },
+        ));
+    }
+
     Ok(Instruction::new(
         Phase::Report,
         Step::Done {
-            say: summary_text(&store.summary()?),
+            say: summary_text(store)?,
         },
     ))
 }
 
-fn summary_text(s: &Summary) -> String {
-    if s.total == 0 {
-        return "I didn't find any accounts linked to your email from the sources checked. Run `accountsweep list` any time to see stored results.".into();
+const BREACHES_SAY: &str = "Checking the sites found against Have I Been Pwned's public list of breaches. Only the list is downloaded; nothing about you is sent.";
+
+/// Whether items need (re)checking for breaches: there are items, the user
+/// didn't skip the check, and nothing changed since the last check.
+fn breach_check_due(store: &Store) -> Result<bool> {
+    if store.answer(BREACHES_SKIPPED_KEY)?.is_some() {
+        return Ok(false);
     }
+    let Some(changed) = store.items_changed_at()? else {
+        return Ok(false);
+    };
+    let parse = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
+    Ok(match store.breaches_checked_at()? {
+        None => true,
+        // Compared as times: as text, "…:57Z" would sort after "…:57.1Z".
+        Some(checked) => match (parse(&changed), parse(&checked)) {
+            (Some(changed), Some(checked)) => changed > checked,
+            _ => true,
+        },
+    })
+}
+
+fn summary_text(store: &Store) -> Result<String> {
+    let s = store.summary()?;
+    if s.total == 0 {
+        return Ok("I didn't find any accounts linked to your email from the sources checked. Run `accountsweep list` any time to see stored results.".into());
+    }
+    let breaches = if store.answer(BREACHES_SKIPPED_KEY)?.is_some() {
+        "The breach check was skipped.".to_string()
+    } else {
+        breach_text(&store.breach_counts()?)
+    };
+    Ok(format!(
+        "{} {breaches} Recommendations come in a later version. To see the full list yourself, run `accountsweep list` in a terminal.",
+        found_text(&s)
+    ))
+}
+
+/// What the breach check found. "No known breach" only means none is
+/// public in the catalog, so the text never calls anything safe.
+fn breach_text(c: &BreachCounts) -> String {
+    let checked = match c.breached {
+        0 => format!(
+            "None of the {} sites checked is in Have I Been Pwned's list of known breaches (that only means no breach of them is public).",
+            c.checked
+        ),
+        1 => format!(
+            "1 of the {} sites checked had a known breach (Have I Been Pwned); run `accountsweep list` to see which.",
+            c.checked
+        ),
+        n => format!(
+            "{n} of the {} sites checked had a known breach (Have I Been Pwned); run `accountsweep list` to see which.",
+            c.checked
+        ),
+    };
+    match c.not_checked {
+        0 => checked,
+        1 => format!(
+            "{checked} 1 item couldn't be checked (its mail came through a bulk-email service, so its site is unknown)."
+        ),
+        n => format!(
+            "{checked} {n} items couldn't be checked (their mail came through a bulk-email service, so their sites are unknown)."
+        ),
+    }
+}
+
+fn found_text(s: &Summary) -> String {
     let count = |k: &str| s.by_type.get(k).copied().unwrap_or(0);
     let mut parts = Vec::new();
     for (key, singular, plural) in [
@@ -375,7 +464,7 @@ fn summary_text(s: &Summary) -> String {
         }
     }
     format!(
-        "Found {} item{} linked to your email: {}. Breach checks and recommendations aren't available yet in this version. To see the full list yourself, run `accountsweep list` in a terminal.",
+        "Found {} item{} linked to your email: {}.",
         s.total,
         if s.total == 1 { "" } else { "s" },
         parts.join(", ")
@@ -425,13 +514,15 @@ fn invalid(key: &str, expected: &str) -> Error {
     )
 }
 
-/// Skip a source (e.g. the agent has no Gmail connector).
+/// Skip a step: Gmail (the agent has no connector) or the breach check
+/// (the catalog can't be downloaded).
 pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
         "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes"),
+        "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes"),
         other => Err(Error::coded(
             ErrorCode::InvalidAnswer,
-            format!("unknown source '{other}'. Supported: gmail"),
+            format!("unknown step '{other}'. Supported: gmail, breaches"),
         )),
     }
 }

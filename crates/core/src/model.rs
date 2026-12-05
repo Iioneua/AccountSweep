@@ -132,6 +132,31 @@ pub struct Account {
     pub evidence: BTreeMap<String, u32>,
     /// Workflow status.
     pub status: String,
+    /// Known breaches of the item's site (Have I Been Pwned, matched by
+    /// domain). Empty when none is known or the item has no domain.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub breaches: Vec<Breach>,
+}
+
+/// One breach from Have I Been Pwned's public catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Breach {
+    /// HIBP's stable name for the breach.
+    pub name: String,
+    /// Display title.
+    pub title: String,
+    /// Registrable domain of the breached site (after aliases).
+    pub domain: String,
+    /// When the breach happened (YYYY-MM-DD).
+    pub breach_date: String,
+    /// When HIBP added it (YYYY-MM-DD).
+    pub added_date: String,
+    /// Accounts in the breach.
+    pub pwn_count: u64,
+    /// Kinds of data exposed ("Email addresses", "Passwords", ...).
+    pub data_classes: Vec<String>,
+    /// Whether HIBP verified the breach.
+    pub verified: bool,
 }
 
 /// Lowercase hex of SHA-256, truncated to `len` hex characters.

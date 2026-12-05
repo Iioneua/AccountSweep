@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::classify::match_key;
 use crate::error::Result;
 use crate::model::{
-    Account, AccountType, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE, site_confidence,
+    Account, AccountType, Breach, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE, site_confidence,
 };
 use crate::rules::{Category, rules};
 
@@ -23,7 +23,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -80,6 +80,53 @@ ALTER TABLE query_runs ADD COLUMN last_new_items INTEGER NOT NULL DEFAULT 0;
 const MIGRATION_3: &str = "
 ALTER TABLE accounts ADD COLUMN signed_in_with TEXT;
 ";
+
+/// The breach check: HIBP's catalog (public data, replaced on each
+/// download), which items match which breach, and small state values.
+const MIGRATION_4: &str = "
+CREATE TABLE breach_catalog (
+    name         TEXT PRIMARY KEY,
+    title        TEXT NOT NULL,
+    domain       TEXT NOT NULL,
+    breach_date  TEXT NOT NULL,
+    added_date   TEXT NOT NULL,
+    pwn_count    INTEGER NOT NULL,
+    data_classes TEXT NOT NULL,
+    verified     INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX breach_catalog_domain ON breach_catalog(domain);
+
+CREATE TABLE account_breaches (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    breach_name TEXT NOT NULL,
+    match       TEXT NOT NULL,
+    PRIMARY KEY (account_id, breach_name)
+) STRICT;
+
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+";
+
+/// `meta` key: when the breach catalog was downloaded (RFC 3339).
+const CATALOG_FETCHED_AT: &str = "hibp_catalog_fetched_at";
+/// `meta` key: when items were last matched against the catalog.
+const BREACHES_CHECKED_AT: &str = "breaches_checked_at";
+
+/// What the breach check looked at. Sites are counted once however many
+/// items share their domain (several publications on one newsletter
+/// platform are one account at the platform).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BreachCounts {
+    /// Sites (distinct domains of site items) matched against the catalog.
+    pub checked: u32,
+    /// Site items without a domain (bulk-relay mail): not checked.
+    pub not_checked: u32,
+    /// Checked sites with at least one known breach.
+    pub breached: u32,
+}
 
 /// What is known about one search that ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +243,12 @@ impl Store {
         let version: i32 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        for (target, sql) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+        for (target, sql) in [
+            (1, MIGRATION_1),
+            (2, MIGRATION_2),
+            (3, MIGRATION_3),
+            (4, MIGRATION_4),
+        ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
                 tx.execute_batch(sql)?;
@@ -204,7 +256,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 3, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 4, "add the new migration above");
         Ok(())
     }
 
@@ -402,6 +454,7 @@ impl Store {
         rows.into_iter()
             .map(|mut a| {
                 a.evidence = self.evidence(&a.id)?;
+                a.breaches = self.breaches_of(&a.id)?;
                 Ok(a)
             })
             .collect()
@@ -422,6 +475,7 @@ impl Store {
         match found {
             Some(mut a) => {
                 a.evidence = self.evidence(&a.id)?;
+                a.breaches = self.breaches_of(&a.id)?;
                 Ok(Some(a))
             }
             None => Ok(None),
@@ -436,6 +490,127 @@ impl Store {
             .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
             .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
         Ok(map)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// When the breach catalog was downloaded (RFC 3339), if ever.
+    pub fn catalog_fetched_at(&self) -> Result<Option<String>> {
+        self.meta(CATALOG_FETCHED_AT)
+    }
+
+    /// When items were last matched against the breach catalog, if ever.
+    pub fn breaches_checked_at(&self) -> Result<Option<String>> {
+        self.meta(BREACHES_CHECKED_AT)
+    }
+
+    /// When any item last changed (RFC 3339), if there are items.
+    pub fn items_changed_at(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT MAX(updated_at) FROM accounts", [], |r| r.get(0))?)
+    }
+
+    /// Replace the stored breach catalog with a new download.
+    pub fn replace_catalog(&self, catalog: &[Breach], fetched_at: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM account_breaches", [])?;
+        tx.execute("DELETE FROM breach_catalog", [])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO breach_catalog
+                 (name, title, domain, breach_date, added_date, pwn_count, data_classes, verified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for b in catalog {
+                let classes =
+                    serde_json::to_string(&b.data_classes).unwrap_or_else(|_| "[]".into());
+                insert.execute(params![
+                    b.name,
+                    b.title,
+                    b.domain,
+                    b.breach_date,
+                    b.added_date,
+                    i64::try_from(b.pwn_count).unwrap_or(i64::MAX),
+                    classes,
+                    b.verified,
+                ])?;
+            }
+        }
+        set_meta(&tx, CATALOG_FETCHED_AT, fetched_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Match every site item against the stored catalog by domain, replacing
+    /// earlier matches. Items from Google or Microsoft alerts (connected
+    /// apps, sign-ins) aren't site accounts and are left out.
+    pub fn match_breaches(&self, checked_at: &str) -> Result<BreachCounts> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM account_breaches", [])?;
+        tx.execute(
+            "INSERT INTO account_breaches (account_id, breach_name, match)
+             SELECT a.id, c.name, 'domain'
+             FROM accounts a JOIN breach_catalog c ON c.domain = a.domain
+             WHERE a.provider IS NULL",
+            [],
+        )?;
+        set_meta(&tx, BREACHES_CHECKED_AT, checked_at)?;
+        tx.commit()?;
+        self.breach_counts()
+    }
+
+    /// Item counts of the last breach check, from what is stored now.
+    pub fn breach_counts(&self) -> Result<BreachCounts> {
+        Ok(self.conn.query_row(
+            "SELECT
+                COUNT(DISTINCT domain),
+                COUNT(*) FILTER (WHERE domain IS NULL),
+                (SELECT COUNT(DISTINCT a.domain)
+                 FROM account_breaches ab JOIN accounts a ON a.id = ab.account_id)
+             FROM accounts WHERE provider IS NULL",
+            [],
+            |r| {
+                Ok(BreachCounts {
+                    checked: r.get(0)?,
+                    not_checked: r.get(1)?,
+                    breached: r.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    /// Known breaches of one item, newest first.
+    fn breaches_of(&self, id: &str) -> Result<Vec<Breach>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.name, c.title, c.domain, c.breach_date, c.added_date, c.pwn_count,
+                    c.data_classes, c.verified
+             FROM account_breaches ab JOIN breach_catalog c ON c.name = ab.breach_name
+             WHERE ab.account_id = ?1
+             ORDER BY c.breach_date DESC, c.name ASC",
+        )?;
+        let rows = stmt
+            .query_map([id], |r| {
+                let classes: String = r.get(6)?;
+                let pwn: i64 = r.get(5)?;
+                Ok(Breach {
+                    name: r.get(0)?,
+                    title: r.get(1)?,
+                    domain: r.get(2)?,
+                    breach_date: r.get(3)?,
+                    added_date: r.get(4)?,
+                    pwn_count: u64::try_from(pwn).unwrap_or(0),
+                    data_classes: serde_json::from_str(&classes).unwrap_or_default(),
+                    verified: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Item counts by type.
@@ -453,6 +628,15 @@ impl Store {
     }
 }
 
+fn set_meta(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let kind: String = r.get(3)?;
     let confidence: i64 = r.get(6)?;
@@ -467,6 +651,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         first_seen: r.get(7)?,
         last_seen: r.get(8)?,
         evidence: BTreeMap::new(),
+        breaches: Vec::new(),
         status: r.get(9)?,
         signed_in_with: r.get(10)?,
     })
