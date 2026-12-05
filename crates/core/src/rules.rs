@@ -24,6 +24,9 @@ pub enum Category {
     Receipt,
     /// Subscription, renewal or trial.
     Subscription,
+    /// Transactional notification (Gmail's "Updates"): statements, alerts,
+    /// activity. Weaker sign of an account.
+    Notification,
     /// Security alert from an account provider.
     SecurityAlert,
     /// Newsletter or digest.
@@ -33,6 +36,18 @@ pub enum Category {
 }
 
 impl Category {
+    /// All categories.
+    pub const ALL: [Category; 8] = [
+        Category::Welcome,
+        Category::PasswordReset,
+        Category::Receipt,
+        Category::Subscription,
+        Category::Notification,
+        Category::SecurityAlert,
+        Category::Newsletter,
+        Category::Other,
+    ];
+
     /// Stable string form, as stored in the database.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -40,6 +55,7 @@ impl Category {
             Category::PasswordReset => "password_reset",
             Category::Receipt => "receipt",
             Category::Subscription => "subscription",
+            Category::Notification => "notification",
             Category::SecurityAlert => "security_alert",
             Category::Newsletter => "newsletter",
             Category::Other => "other",
@@ -48,19 +64,18 @@ impl Category {
 
     /// Parse the stored string form.
     pub fn parse(s: &str) -> Option<Self> {
-        [
-            Category::Welcome,
-            Category::PasswordReset,
-            Category::Receipt,
-            Category::Subscription,
-            Category::SecurityAlert,
-            Category::Newsletter,
-            Category::Other,
-        ]
-        .into_iter()
-        .find(|c| c.as_str() == s)
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
     }
 }
+
+/// Longest Gmail query the tool hands out (also the `next.v1` limit).
+pub const MAX_QUERY_LEN: usize = 500;
+
+/// Longest `q` of a query with `exclude_known`, leaving room for exclusions.
+pub const MAX_DISCOVERY_BASE_LEN: usize = 300;
+
+/// Most rounds a discovery query may run.
+pub const MAX_ROUNDS: u32 = 5;
 
 /// A header field the agent sends only for queries that ask for it.
 /// `message_id` and `from` are always sent.
@@ -99,6 +114,18 @@ pub struct Query {
     /// Fields the agent must send besides `message_id` and `from`.
     #[serde(default)]
     pub also_send: Vec<ExtraField>,
+    /// Discovery search: runs after all others, one at a time, excluding
+    /// sender domains already found.
+    #[serde(default)]
+    pub exclude_known: bool,
+    /// How many times a discovery search may run (each round excludes the
+    /// senders found so far).
+    #[serde(default = "one")]
+    pub rounds: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// Sender lists.
@@ -108,6 +135,8 @@ pub struct Senders {
     pub freemail: BTreeSet<String>,
     /// Bulk-email relays; grouped by display name.
     pub relays: BTreeSet<String>,
+    /// Newsletter platforms; grouped by display name, platform domain kept.
+    pub platforms: BTreeSet<String>,
     /// Sending domain → site domain.
     pub aliases: BTreeMap<String, String>,
 }
@@ -177,6 +206,7 @@ struct QueriesFile {
 struct SendersFile {
     freemail: Vec<String>,
     relays: Vec<String>,
+    platforms: Vec<String>,
     aliases: BTreeMap<String, String>,
 }
 
@@ -189,6 +219,14 @@ struct SubjectsFile {
 
 fn is_lower_ascii_phrase(s: &str) -> bool {
     !s.is_empty() && s.is_ascii() && s == s.to_ascii_lowercase()
+}
+
+/// A domain safe to put into a Gmail query: `[a-z0-9.-]` with a dot.
+pub fn is_query_safe_domain(s: &str) -> bool {
+    s.contains('.')
+        && !s.starts_with(['.', '-'])
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
 impl Rules {
@@ -220,13 +258,33 @@ impl Rules {
             if !(1..=100).contains(&query.max_results) {
                 return Err(format!("query '{}': max_results must be 1-100", query.id));
             }
-            if query.q.trim().is_empty() || query.q.len() > 500 {
-                return Err(format!("query '{}': q must be 1-500 characters", query.id));
+            let max_q = if query.exclude_known {
+                MAX_DISCOVERY_BASE_LEN
+            } else {
+                MAX_QUERY_LEN
+            };
+            if query.q.trim().is_empty() || query.q.len() > max_q {
+                return Err(format!(
+                    "query '{}': q must be 1-{max_q} characters",
+                    query.id
+                ));
             }
             let unique: BTreeSet<_> = query.also_send.iter().collect();
             if unique.len() != query.also_send.len() {
                 return Err(format!(
                     "query '{}': also_send lists a field twice",
+                    query.id
+                ));
+            }
+            if !(1..=MAX_ROUNDS).contains(&query.rounds) {
+                return Err(format!(
+                    "query '{}': rounds must be 1-{MAX_ROUNDS}",
+                    query.id
+                ));
+            }
+            if query.rounds > 1 && !query.exclude_known {
+                return Err(format!(
+                    "query '{}': rounds > 1 needs exclude_known (a repeat would return the same mail)",
                     query.id
                 ));
             }
@@ -239,6 +297,11 @@ impl Rules {
             if let Some(bad) = list.iter().find(|d| !is_lower_ascii_phrase(d)) {
                 return Err(format!("senders.toml: '{bad}' must be a lowercase domain"));
             }
+        }
+        if let Some(bad) = s.platforms.iter().find(|d| !is_query_safe_domain(d)) {
+            return Err(format!(
+                "senders.toml: platform '{bad}' must be a lowercase domain ([a-z0-9.-])"
+            ));
         }
         for rule in &sub.category {
             if let Some(bad) = rule.contains.iter().find(|p| !is_lower_ascii_phrase(p)) {
@@ -274,6 +337,7 @@ impl Rules {
             senders: Senders {
                 freemail: s.freemail.into_iter().collect(),
                 relays: s.relays.into_iter().collect(),
+                platforms: s.platforms.into_iter().collect(),
                 aliases: s.aliases,
             },
             categories: sub.category,
@@ -310,10 +374,50 @@ mod tests {
 
     #[test]
     fn category_round_trips() {
-        for c in [Category::Welcome, Category::Other, Category::SecurityAlert] {
+        for c in Category::ALL {
             assert_eq!(Category::parse(c.as_str()), Some(c));
         }
         assert_eq!(Category::parse("nope"), None);
+    }
+
+    #[test]
+    fn platform_search_covers_every_platform() {
+        let r = Rules::parse(QUERIES_TOML, SENDERS_TOML, SUBJECTS_TOML).expect("valid rules");
+        let q = &r.query("newsletter_platforms").expect("platform search").q;
+        for p in &r.senders.platforms {
+            assert!(q.contains(p.as_str()), "newsletter_platforms misses {p}");
+        }
+    }
+
+    #[test]
+    fn discovery_settings_are_validated() {
+        let query = |extra: &str| {
+            format!(
+                "[[query]]\nid = \"all\"\nq = \"category:updates\"\ncategory = \"notification\"\nmax_results = 5\n{extra}"
+            )
+        };
+        let parse = |extra: &str| Rules::parse(&query(extra), SENDERS_TOML, SUBJECTS_TOML);
+        assert!(parse("exclude_known = true\nrounds = 3").is_ok());
+        assert!(parse("rounds = 2").is_err(), "repeats need exclusions");
+        assert!(parse("exclude_known = true\nrounds = 0").is_err());
+        assert!(parse("exclude_known = true\nrounds = 6").is_err());
+        let long = format!(
+            "[[query]]\nid = \"all\"\nq = \"{}\"\ncategory = \"newsletter\"\nmax_results = 5\nexclude_known = true",
+            "x".repeat(MAX_DISCOVERY_BASE_LEN + 1)
+        );
+        assert!(
+            Rules::parse(&long, SENDERS_TOML, SUBJECTS_TOML).is_err(),
+            "discovery q must leave room for exclusions"
+        );
+    }
+
+    #[test]
+    fn query_safe_domains() {
+        assert!(is_query_safe_domain("mail.shop.example"));
+        assert!(!is_query_safe_domain("shop"));
+        assert!(!is_query_safe_domain("shop.example)"));
+        assert!(!is_query_safe_domain("Shop.example"));
+        assert!(!is_query_safe_domain("-shop.example"));
     }
 
     #[test]

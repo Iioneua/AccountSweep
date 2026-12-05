@@ -9,16 +9,28 @@
 #   id           stable identifier, [a-z0-9_]
 #   q            Gmail search syntax
 #   category     category of every match; a subject, when sent, can refine it
-#                (welcome, password_reset, receipt, subscription, security_alert)
+#                (welcome, password_reset, receipt, subscription, notification,
+#                newsletter, security_alert)
 #   max_results  cap per query (1-100); keeps the agent's token use bounded
 #   also_send    optional: extra fields the agent must send, "subject" and/or
 #                "date". Ask only where the tool needs them: every field costs
 #                agent tokens per result. A missing date is read from the
 #                Gmail message ID.
+#   exclude_known  optional (default false): a discovery search. It runs after
+#                all other searches, one at a time, and the tool appends
+#                `-from:(...)` with sender domains already found (newsletter
+#                platforms first, then the most frequent senders), so results
+#                show new senders. `q` must leave room: at most 300 characters.
+#   rounds       optional (default 1, at most 5; more than 1 needs
+#                exclude_known): the tool hands the search out again, with the
+#                new senders excluded too, while a round fills `max_results`
+#                and still finds new items.
 #
 # Order matters: the agent runs searches in this order, and a message is
 # stored only the first time it is seen. Alert searches come first because
-# they send subjects, which other searches don't.
+# they send subjects, which other searches don't. `updates` runs before
+# `newsletters` so Gmail's "Updates" (transactional) label wins over a mere
+# unsubscribe link.
 
 [[query]]
 id = "google_alerts"
@@ -63,3 +75,25 @@ id = "social_signins"
 category = "welcome"
 max_results = 30
 q = '"Sign in with Google" OR "Sign in with Apple" OR "Log in with Facebook" OR "Continue with Google"'
+
+[[query]]
+id = "newsletter_platforms"
+category = "newsletter"
+max_results = 40
+q = 'from:(substack.com OR beehiiv.com OR ghost.io OR medium.com OR buttondown.email)'
+
+[[query]]
+id = "updates"
+category = "notification"
+max_results = 40
+exclude_known = true
+rounds = 2
+q = 'category:updates'
+
+[[query]]
+id = "newsletters"
+category = "newsletter"
+max_results = 40
+exclude_known = true
+rounds = 3
+q = 'category:promotions OR category:forums OR unsubscribe'

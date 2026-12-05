@@ -20,7 +20,7 @@ use crate::rules::Category;
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -63,6 +63,25 @@ CREATE TABLE query_runs (
     ran_at   TEXT NOT NULL
 ) STRICT;
 ";
+
+/// Rounds of discovery searches: how often each ran and what the last
+/// round brought, to decide whether another round is worth it.
+const MIGRATION_2: &str = "
+ALTER TABLE query_runs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE query_runs ADD COLUMN last_received INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE query_runs ADD COLUMN last_new_items INTEGER NOT NULL DEFAULT 0;
+";
+
+/// What is known about one search that ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryRun {
+    /// How many times its results were ingested.
+    pub rounds: u32,
+    /// Results received in the last round.
+    pub last_received: u32,
+    /// Items the last round created.
+    pub last_new_items: u32,
+}
 
 /// Default data folder: the user's local (non-roaming) app-data directory,
 /// e.g. `%LOCALAPPDATA%\AccountSweep\data` on Windows.
@@ -168,12 +187,15 @@ impl Store {
         let version: i32 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < 1 {
-            let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(MIGRATION_1)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+        for (target, sql) in [(1, MIGRATION_1), (2, MIGRATION_2)] {
+            if version < target {
+                let tx = self.conn.unchecked_transaction()?;
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", target)?;
+                tx.commit()?;
+            }
         }
+        debug_assert_eq!(SCHEMA_VERSION, 2, "add the new migration above");
         Ok(())
     }
 
@@ -218,20 +240,55 @@ impl Store {
 
     /// Ids of Gmail queries already ingested.
     pub fn completed_queries(&self) -> Result<BTreeSet<String>> {
-        let mut stmt = self.conn.prepare("SELECT query_id FROM query_runs")?;
-        let ids = stmt
+        Ok(self.query_runs()?.into_keys().collect())
+    }
+
+    /// Gmail queries already ingested, with their round counts.
+    pub fn query_runs(&self) -> Result<BTreeMap<String, QueryRun>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT query_id, rounds, last_received, last_new_items FROM query_runs")?;
+        let runs = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    QueryRun {
+                        rounds: r.get(1)?,
+                        last_received: r.get(2)?,
+                        last_new_items: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+        Ok(runs)
+    }
+
+    /// Registrable sender domains seen so far, most frequent first.
+    pub fn sender_domains(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_domain FROM sightings WHERE sender_domain IS NOT NULL
+             GROUP BY sender_domain ORDER BY COUNT(*) DESC, sender_domain ASC",
+        )?;
+        let domains = stmt
             .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        Ok(ids)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(domains)
     }
 
     /// Store a batch of sightings for one query in a single transaction.
+    /// `received` is how many results the agent sent (for round decisions).
     /// Returns how many sightings were new. A message already stored (e.g.
     /// found by an earlier search) is skipped, so it can't create an item.
-    pub fn ingest_batch(&self, query_id: &str, sightings: &[NewSighting]) -> Result<u32> {
+    pub fn ingest_batch(
+        &self,
+        query_id: &str,
+        received: u32,
+        sightings: &[NewSighting],
+    ) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
         let ts = now();
         let mut new = 0u32;
+        let mut new_items = 0u32;
         let mut touched = BTreeSet::new();
         for s in sightings {
             let known: bool = tx.query_row(
@@ -242,7 +299,7 @@ impl Store {
             if known {
                 continue;
             }
-            tx.execute(
+            new_items += u32::try_from(tx.execute(
                 "INSERT OR IGNORE INTO accounts
                    (id, site, domain, kind, label, provider, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -255,7 +312,8 @@ impl Store {
                     s.provider,
                     ts
                 ],
-            )?;
+            )?)
+            .unwrap_or(0);
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO sightings
                    (account_id, source, category, seen_on, sender_domain, message_hash)
@@ -277,9 +335,18 @@ impl Store {
             refresh_account(&tx, id, &ts)?;
         }
         tx.execute(
-            "INSERT INTO query_runs (query_id, items, ran_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(query_id) DO UPDATE SET items = items + excluded.items, ran_at = excluded.ran_at",
-            params![query_id, u32::try_from(sightings.len()).unwrap_or(u32::MAX), ts],
+            "INSERT INTO query_runs (query_id, items, ran_at, rounds, last_received, last_new_items)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)
+             ON CONFLICT(query_id) DO UPDATE SET
+               items = items + excluded.items, ran_at = excluded.ran_at, rounds = rounds + 1,
+               last_received = excluded.last_received, last_new_items = excluded.last_new_items",
+            params![
+                query_id,
+                u32::try_from(sightings.len()).unwrap_or(u32::MAX),
+                ts,
+                received,
+                new_items
+            ],
         )?;
         tx.commit()?;
         Ok(new)

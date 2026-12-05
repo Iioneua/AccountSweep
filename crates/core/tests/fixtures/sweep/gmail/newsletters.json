@@ -1,0 +1,14 @@
+{
+  "schema": "accountsweep.ingest.gmail_headers.v1",
+  "query_id": "newsletters",
+  "items": [
+    {
+      "message_id": "19ac9be8e202b7e1",
+      "from": "Example Deals <bounce@em7.sendgrid.net>"
+    },
+    {
+      "message_id": "193f9fc93e02b7e1",
+      "from": "Example Magazine <news@magazine.example>"
+    }
+  ]
+}

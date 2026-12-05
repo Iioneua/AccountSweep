@@ -263,36 +263,46 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             continue;
         }
 
-        match classify_sender(&sender, r) {
-            SenderClass::Personal => report.ignored_personal += 1,
-            SenderClass::Site { domain, site } => {
-                let category = subject
-                    .and_then(|s| classify_subject(s, r))
-                    .unwrap_or(match query.category {
-                        Category::SecurityAlert => Category::Other,
-                        c => c,
-                    });
-                let key = match &domain {
-                    Some(d) => format!("site|{d}"),
-                    None => format!("site|relay:{}", site.to_lowercase()),
-                };
-                sightings.push(NewSighting {
-                    account_id: account_id(&key),
-                    site,
-                    domain,
-                    kind: AccountType::from_categories(&[category]),
-                    label: None,
-                    provider: None,
-                    category,
-                    seen_on,
-                    sender_domain,
-                    message_hash,
-                });
+        let (key, site, domain) = match classify_sender(&sender, r) {
+            SenderClass::Personal => {
+                report.ignored_personal += 1;
+                continue;
             }
-        }
+            SenderClass::Site {
+                domain: Some(d),
+                site,
+            } => (format!("site|{d}"), site, Some(d)),
+            SenderClass::Site { domain: None, site } => {
+                (format!("site|relay:{}", site.to_lowercase()), site, None)
+            }
+            SenderClass::Publication { platform, site } => (
+                format!("site|{platform}|{}", site.to_lowercase()),
+                site,
+                Some(platform),
+            ),
+        };
+        let category =
+            subject
+                .and_then(|s| classify_subject(s, r))
+                .unwrap_or(match query.category {
+                    Category::SecurityAlert => Category::Other,
+                    c => c,
+                });
+        sightings.push(NewSighting {
+            account_id: account_id(&key),
+            site,
+            domain,
+            kind: AccountType::from_categories(&[category]),
+            label: None,
+            provider: None,
+            category,
+            seen_on,
+            sender_domain,
+            message_hash,
+        });
     }
 
-    report.stored = store.ingest_batch(&batch.query_id, &sightings)?;
+    report.stored = store.ingest_batch(&batch.query_id, report.received, &sightings)?;
     report.items_total = store.summary()?.total;
     report.queries_left = u32::try_from(flow::pending_queries(store)?.len()).unwrap_or(u32::MAX);
     Ok(report)

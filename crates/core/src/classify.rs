@@ -82,6 +82,13 @@ pub enum SenderClass {
         /// Display name for the site.
         site: String,
     },
+    /// One publication on a newsletter platform (grouped by its name).
+    Publication {
+        /// Registrable domain of the platform.
+        platform: String,
+        /// Publication name.
+        site: String,
+    },
 }
 
 /// Registrable domain (eTLD+1) of a host, using the Public Suffix List.
@@ -201,6 +208,23 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
         {
             Some(site) => SenderClass::Site { domain: None, site },
             None => SenderClass::Personal,
+        };
+    }
+    if rules.senders.platforms.contains(&registrable) {
+        // Without a usable name the mail is from the platform itself.
+        let name = sender
+            .display_name
+            .as_deref()
+            .and_then(|n| site_name(n, Some(&registrable)));
+        return match name {
+            Some(site) => SenderClass::Publication {
+                platform: registrable,
+                site,
+            },
+            None => SenderClass::Site {
+                site: name_from_domain(&registrable),
+                domain: Some(registrable),
+            },
         };
     }
     let domain = rules
@@ -420,7 +444,7 @@ mod tests {
 
     fn site_of(from: &str) -> String {
         match classify_sender(&sender(from), rules()) {
-            SenderClass::Site { site, .. } => site,
+            SenderClass::Site { site, .. } | SenderClass::Publication { site, .. } => site,
             SenderClass::Personal => "<personal>".into(),
         }
     }
@@ -463,6 +487,33 @@ mod tests {
         assert_eq!(
             site_of("Letters from Home <hi@letters.example>"),
             "Letters from Home"
+        );
+    }
+
+    #[test]
+    fn newsletter_platforms_give_one_item_per_publication() {
+        let r = rules();
+        assert_eq!(
+            classify_sender(&sender("Example Weekly <exampleweekly@substack.com>"), r),
+            SenderClass::Publication {
+                platform: "substack.com".into(),
+                site: "Example Weekly".into()
+            }
+        );
+        assert_eq!(
+            classify_sender(&sender("Example Letters <hi@mail.beehiiv.com>"), r),
+            SenderClass::Publication {
+                platform: "beehiiv.com".into(),
+                site: "Example Letters".into()
+            }
+        );
+        // No usable name: the platform itself.
+        assert_eq!(
+            classify_sender(&sender("No-Reply <no-reply@substack.com>"), r),
+            SenderClass::Site {
+                domain: Some("substack.com".into()),
+                site: "Substack".into()
+            }
         );
     }
 

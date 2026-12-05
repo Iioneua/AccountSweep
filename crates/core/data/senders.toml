@@ -22,6 +22,15 @@ relays = [
   "sparkpostmail.com",
 ]
 
+# Newsletter platforms. Many publications send from the same platform domain,
+# so their mail is grouped by display name (one item per publication); the
+# item keeps the platform domain, since subscribing creates an account there.
+# The `newsletter_platforms` search in queries.toml covers these domains, so
+# discovery searches exclude them.
+platforms = [
+  "beehiiv.com", "buttondown.email", "ghost.io", "medium.com", "substack.com",
+]
+
 # Services that send mail from a different registrable domain than their site.
 [aliases]
 "facebookmail.com" = "facebook.com"

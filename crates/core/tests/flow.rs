@@ -9,7 +9,7 @@ use accountsweep_core::flow::{self, Phase, Step};
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
 use accountsweep_core::output::ErrorCode;
-use accountsweep_core::rules::rules;
+use accountsweep_core::rules::{MAX_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
 use serde_json::Value;
@@ -83,23 +83,178 @@ fn full_basic_sweep_follows_the_state_machine() {
     assert!(matches!(i.step, Step::AskUser { key: "sources", .. }));
 
     flow::answer(&store, "sources", "gmail").expect("sources");
-    let i = flow::next(&store).expect("next");
-    assert_valid_instruction(&i);
-    let Step::ConnectorRead { queries, .. } = &i.step else {
-        panic!("expected connector_read, got {i:?}");
-    };
-    assert_eq!(queries.len(), rules().queries.len());
+    let handed_out = run_gmail_searches(&store);
 
-    for q in &rules().queries {
-        ingest::ingest(&store, Kind::GmailHeaders, &sweep_file(&q.id)).expect("ingest");
-        let i = flow::next(&store).expect("next");
-        assert_valid_instruction(&i);
-    }
+    // Every search ran once (fixtures are smaller than max_results, so no
+    // extra rounds), plain searches first, discovery searches last and alone.
+    let ids: Vec<&str> = handed_out.iter().flatten().map(String::as_str).collect();
+    let pack: Vec<&str> = rules().queries.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, pack);
+    let discovery: Vec<&str> = rules()
+        .queries
+        .iter()
+        .filter(|q| q.exclude_known)
+        .map(|q| q.id.as_str())
+        .collect();
+    assert!(discovery.len() >= 2);
+    let tail: Vec<&Vec<String>> = handed_out.iter().rev().take(discovery.len()).collect();
+    assert!(tail.iter().all(|batch| batch.len() == 1), "{handed_out:?}");
 
     let i = flow::next(&store).expect("next");
     assert_eq!(i.phase, Phase::Report);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 11 items"), "summary: {}", i.say());
+    assert!(i.say().contains("Found 17 items"), "summary: {}", i.say());
+}
+
+/// Follow `next` through every `connector_read`, ingesting each search's
+/// fixture. Returns the query ids of each instruction.
+fn run_gmail_searches(store: &Store) -> Vec<Vec<String>> {
+    let mut handed_out = Vec::new();
+    for _ in 0..30 {
+        let i = flow::next(store).expect("next");
+        assert_valid_instruction(&i);
+        let Step::ConnectorRead { queries, .. } = &i.step else {
+            return handed_out;
+        };
+        for q in queries {
+            ingest::ingest(store, Kind::GmailHeaders, &sweep_file(&q.id)).expect("ingest");
+        }
+        handed_out.push(queries.iter().map(|q| q.id.clone()).collect());
+    }
+    panic!("the sweep never finished: {handed_out:?}");
+}
+
+fn connector_queries(store: &Store) -> Vec<flow::QueryOut> {
+    match flow::next(store).expect("next").step {
+        Step::ConnectorRead { queries, .. } => queries,
+        other => panic!("expected connector_read, got {other:?}"),
+    }
+}
+
+/// Ingest the fixtures of every plain (non-discovery) search.
+fn ingest_plain_searches(store: &Store) {
+    for q in rules().queries.iter().filter(|q| !q.exclude_known) {
+        ingest::ingest(store, Kind::GmailHeaders, &sweep_file(&q.id)).expect("ingest");
+    }
+}
+
+/// A full page of compact results from `n` new senders `<prefix>NN.example`.
+fn full_page(query_id: &str, prefix: &str, n: u32) -> String {
+    let items: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                r#"{{"message_id":"<{prefix}{i}@{prefix}{i:02}.example>","from":"Example {prefix} {i} <hi@{prefix}{i:02}.example>"}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"{query_id}","items":[{}]}}"#,
+        items.join(",")
+    )
+}
+
+#[test]
+fn discovery_searches_exclude_senders_already_found() {
+    let (_home, store) = consented("exclusions");
+    ingest_plain_searches(&store);
+
+    let queries = connector_queries(&store);
+    assert_eq!(queries.len(), 1, "discovery searches come one at a time");
+    let updates = &queries[0];
+    assert_eq!(updates.id, "updates");
+    assert!(
+        updates.q.starts_with("(category:updates) -from:("),
+        "{}",
+        updates.q
+    );
+    assert!(updates.q.len() <= MAX_QUERY_LEN);
+    for excluded in [
+        "substack.com",
+        "shop.example",
+        "notes.example",
+        "google.com",
+    ] {
+        assert!(
+            updates.q.contains(excluded),
+            "{excluded} missing: {}",
+            updates.q
+        );
+    }
+    assert!(
+        !updates.q.contains("sendgrid.net"),
+        "relays carry many brands, never excluded: {}",
+        updates.q
+    );
+
+    ingest::ingest(&store, Kind::GmailHeaders, &sweep_file("updates")).expect("ingest");
+    let newsletters = &connector_queries(&store)[0];
+    assert_eq!(newsletters.id, "newsletters");
+    assert!(
+        newsletters.q.contains("bank.example"),
+        "senders found by the previous search are excluded too: {}",
+        newsletters.q
+    );
+}
+
+#[test]
+fn a_full_page_with_new_senders_earns_another_round() {
+    let (_home, store) = consented("rounds");
+    ingest_plain_searches(&store);
+    let updates = rules().query("updates").expect("updates");
+    assert_eq!(updates.rounds, 2);
+
+    // Round 1 fills the page with new senders: round 2 excludes them too.
+    let page = full_page("updates", "upd", updates.max_results);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
+    let next = &connector_queries(&store)[0];
+    assert_eq!(next.id, "updates");
+    assert!(next.q.contains("upd00.example"), "{}", next.q);
+
+    // Round 2 is the last one allowed, even if full.
+    let page = full_page("updates", "more", updates.max_results);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 2");
+    assert_eq!(connector_queries(&store)[0].id, "newsletters");
+}
+
+#[test]
+fn a_short_or_stale_round_ends_the_search() {
+    let (_home, store) = consented("short-round");
+    ingest_plain_searches(&store);
+
+    // A page that isn't full: one round is enough.
+    let page = full_page("updates", "upd", 3);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("short round");
+    assert_eq!(connector_queries(&store)[0].id, "newsletters");
+
+    // A full page earns round 2; a round 2 with nothing new ends it, even
+    // though a third round would be allowed.
+    let newsletters = rules().query("newsletters").expect("newsletters");
+    assert!(newsletters.rounds >= 3);
+    let page = full_page("newsletters", "nl", newsletters.max_results);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
+    assert_eq!(connector_queries(&store)[0].id, "newsletters");
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("stale round 2");
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Done { .. }
+    ));
+}
+
+#[test]
+fn exclusions_never_exceed_the_query_limit() {
+    let many: Vec<String> = (0..300).map(|i| format!("sender{i:03}.example")).collect();
+    let q = flow::exclude_senders("category:updates", many);
+    assert!(q.len() <= MAX_QUERY_LEN, "{}", q.len());
+    assert!(q.ends_with(')'));
+    assert!(q.contains("sender000.example"), "most frequent first");
+
+    // Anything that isn't a plain domain is skipped.
+    let q = flow::exclude_senders(
+        "category:updates",
+        vec!["evil.example) OR (in:anywhere".into(), "ok.example".into()],
+    );
+    assert_eq!(q, "(category:updates) -from:(ok.example)");
+    assert_eq!(flow::exclude_senders("x", Vec::new()), "x");
 }
 
 #[test]
@@ -179,9 +334,31 @@ fn grouping_and_classification_match_expectations() {
         "no generic Google site item: {accounts:#?}"
     );
 
+    // Newsletter platforms: one item per publication, platform domain kept.
+    for name in ["Example Weekly", "Example Letters"] {
+        let publication = find(name);
+        assert_eq!(publication.domain.as_deref(), Some("substack.com"));
+        assert_eq!(publication.kind, AccountType::Newsletter);
+    }
+    // Gmail "Updates": an account, with less confidence than a sign-up.
+    let bank = find("Example Bank");
+    assert_eq!((bank.kind, bank.confidence), (AccountType::Account, 60));
+    assert_eq!(bank.first_seen.as_deref(), Some("2025-08-20"));
+    assert_eq!(
+        find("Example Cloud").domain.as_deref(),
+        Some("cloud.example")
+    );
+    // Promotions / unsubscribe: newsletters, relay mail included.
+    assert_eq!(find("Example Magazine").kind, AccountType::Newsletter);
+    let deals = find("Example Deals");
+    assert_eq!(
+        (deals.kind, deals.domain.as_deref()),
+        (AccountType::Newsletter, None)
+    );
+
     // Personal mail is never stored.
     assert!(accounts.iter().all(|a| !a.site.contains("Alice")));
-    assert_eq!(accounts.len(), 11);
+    assert_eq!(accounts.len(), 17);
 }
 
 #[test]
@@ -259,13 +436,13 @@ fn a_message_found_by_two_searches_counts_once() {
     };
     assert_eq!(
         store
-            .ingest_batch("signups", &[sighting("acc_000000000001", "First")])
+            .ingest_batch("signups", 1, &[sighting("acc_000000000001", "First")])
             .expect("1st"),
         1
     );
     assert_eq!(
         store
-            .ingest_batch("billing", &[sighting("acc_000000000002", "Second")])
+            .ingest_batch("billing", 1, &[sighting("acc_000000000002", "Second")])
             .expect("2nd"),
         0
     );

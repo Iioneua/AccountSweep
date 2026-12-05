@@ -128,6 +128,28 @@ impl AgentSession {
         self.bytes += size;
         value
     }
+
+    /// Follow `next` through every `connector_read`, piping `results(id)`
+    /// to `ingest_with` for each search. Returns the ids in hand-out order.
+    fn run_searches(&mut self, results: impl Fn(&str) -> String) -> Vec<String> {
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let i = self.call(&["next"], None);
+            if i["do"] != "connector_read" {
+                return ids;
+            }
+            let ingest_with: Vec<String> =
+                serde_json::from_value(i["ingest_with"].clone()).expect("argv");
+            let ingest_args: Vec<&str> = ingest_with[1..].iter().map(String::as_str).collect();
+            for q in i["queries"].as_array().expect("queries") {
+                let id = q["id"].as_str().expect("id");
+                let env = self.call(&ingest_args, Some(&results(id)));
+                assert_eq!(env["ok"], true, "{env}");
+                ids.push(id.to_string());
+            }
+        }
+        panic!("the sweep never finished: {ids:?}");
+    }
 }
 
 #[test]
@@ -147,23 +169,16 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(i["key"], "sources");
     assert_eq!(s.call(&["answer", "sources", "gmail"], None)["ok"], true);
 
-    let i = s.call(&["next"], None);
-    assert_eq!(i["do"], "connector_read");
-    let ingest_with: Vec<String> = serde_json::from_value(i["ingest_with"].clone()).expect("argv");
-    let ingest_args: Vec<&str> = ingest_with[1..].iter().map(String::as_str).collect();
-
-    for q in i["queries"].as_array().expect("queries") {
-        let id = q["id"].as_str().expect("id");
-        let env = s.call(&ingest_args, Some(&sweep_file(id)));
-        assert_eq!(env["ok"], true, "{env}");
-    }
+    // Searches come in several instructions; follow `next` until done.
+    let ids = s.run_searches(sweep_file);
+    assert_eq!(ids.len(), rules().queries.len());
 
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
-    assert!(i["say"].as_str().expect("say").contains("Found 11 items"));
+    assert!(i["say"].as_str().expect("say").contains("Found 17 items"));
 
     let list = s.call(&["list"], None);
-    assert_eq!(list["data"]["total"], 11);
+    assert_eq!(list["data"]["total"], 17);
 
     assert!(
         s.bytes <= TOKEN_BUDGET_BYTES,
@@ -226,18 +241,16 @@ fn list_pages_through_every_item_in_agent_mode() {
 }
 
 #[test]
-fn connector_read_lists_every_query_in_the_pack() {
+fn connector_read_hands_out_every_query_in_the_pack() {
     let mut s = AgentSession::new("pack");
     s.call(&["answer", "consent", "yes"], None);
     s.call(&["answer", "sources", "gmail"], None);
-    let i = s.call(&["next"], None);
-    let ids: Vec<&str> = i["queries"]
-        .as_array()
-        .expect("queries")
-        .iter()
-        .map(|q| q["id"].as_str().expect("id"))
-        .collect();
-    let expected: Vec<&str> = rules().queries.iter().map(|q| q.id.as_str()).collect();
+    let ids = s.run_searches(|id| {
+        format!(
+            r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"{id}","items":[]}}"#
+        )
+    });
+    let expected: Vec<String> = rules().queries.iter().map(|q| q.id.clone()).collect();
     assert_eq!(ids, expected);
 }
 
