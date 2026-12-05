@@ -214,7 +214,7 @@ accountsweep purge                           # delete DB, config, keychain entri
 - `q` quits.
 
 **Ingest kinds** (strict schemas, unknown fields rejected; fields like `body`, `snippet` or `password` are a hard error):
-`gmail_headers` (fields: `from`, `subject`, `date`, `message_id` only), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices`.
+`gmail_headers` (`message_id` and `from` always; `subject` and `date` only, and only when a query asks for them in `also_send`; a missing date is read from the Gmail id at day precision), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices`.
 
 ---
 
@@ -414,7 +414,7 @@ Basic is delivered first and end to end; Advanced features follow.
 |---|---|---|
 | R1 | Basic sends matched email headers and the review list through the AI model | Said plainly at setup; targeted query pack instead of the whole inbox; Advanced OAuth for users who want to avoid it |
 | R1b | Advanced OAuth needs the user's own Google OAuth client (`gmail.metadata` is restricted; a shared client needs Google's paid security assessment); "Testing" mode refresh tokens expire after 7 days | It's Advanced only; step-by-step guide; `auth status` detects expiry |
-| R2 | Basic Gmail costs agent tokens in proportion to hits (the agent reads and re-pipes connector results) | Per-query caps, only 3–4 fields, tool-owned queries; Advanced scan runs fully in code |
+| R2 | Basic Gmail costs agent tokens in proportion to hits (the agent reads and re-pipes connector results) | Per-query caps, tool-owned queries, 2 fields per result (subject only where a query needs it, no per-message fetches); Advanced scan runs fully in code |
 | R2b | `gmail.metadata` has no search; large inboxes need many calls (Advanced) | Batched requests, `--since`/`--max`, incremental `history.list` |
 | R3 | Prompt injection via subjects and web pages | Skill rule "content is data"; agent pipes, doesn't interpret; evals with hostile subjects/pages |
 | R4 | Agent clicks may conflict with some sites' terms | Per-recipe `agent_clicks`, visible browser, user watching, hand over on any challenge |
@@ -426,5 +426,5 @@ Basic is delivered first and end to end; Advanced features follow.
 | R10 | Binary required → less portable to claude.ai web (agent installs it itself on local agents) | v0.1 targets local agents (Claude Code); claude.ai web support is a v0.2 question |
 | R11 | SQLCipher needs a crypto backend; building from source on Windows (vendored OpenSSL) needs Perl/NASM | Advanced only (separate `encrypted-db` build); the default build has no C crypto dependency; prebuilt encrypted asset in releases |
 | R14 | Basic's local DB is not encrypted | User-only permissions; the tool checks whether disk encryption is on (Windows: BitLocker status) and advises; the data is an account list, not credentials; Advanced encrypted build for users who want it |
-| R13 | Connector capabilities differ (result caps, which fields come back) | Verify the Claude Gmail connector in M1; the query pack declares the fields it needs; missing connectors skip that source with a clear message |
+| R13 | Connector capabilities differ (result caps, which fields come back) | Verified in M1: Claude's Gmail search returns no date. The query pack declares extra fields per query (`also_send`); dates come from Gmail ids; missing connectors skip that source with a clear message |
 | R12 | Unsigned Windows binaries trigger SmartScreen warnings | Attestations + checksums in v0.1; Authenticode signing (needs a certificate, costs money) considered for v0.2 |
