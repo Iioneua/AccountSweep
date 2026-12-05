@@ -223,7 +223,7 @@ accountsweep purge                           # delete DB, config, keychain entri
 ### Gmail query pack (Basic)
 The tool owns the list of Gmail searches the agent runs (`connector_read`), so the agent never decides what to look for. It covers sign-ups, password resets, receipts and subscriptions, Google and Microsoft security alerts, "Sign in with Google/Apple/Facebook" confirmations, newsletter platforms, Gmail's Updates (notifications) and newsletters (Promotions, Forums, "unsubscribe"). Each query is capped (e.g. 100 results) to bound connector tokens. The query pack is a data file contributors can extend.
 
-**Discovery searches** (Updates, newsletters) run last, one at a time, with `-from:(…)` excluding sender domains already found, so each page shows new senders. While a round fills its cap and still finds new items, the tool hands the same search out again with the longer exclusion list, up to a per-query number of rounds. Every query stays within 500 characters, and only plain `[a-z0-9.-]` domains are ever put into one.
+**Discovery searches** (Updates, newsletters) run last, one at a time, with `-from:(…)` excluding sender domains already found, so each page shows new senders. While a round fills its cap and still finds new items, the tool hands the same search out again with the longer exclusion list, up to a per-query number of rounds. Senders that discovery searches already found are excluded first, since the same kind of search would return them again, then the other known senders, most frequent first. The exclusions fill the room left in one agent output (about 1,100 characters; never more than 1,300, and Gmail accepted 1,299 through Claude's connector). Only plain `[a-z0-9.-]` domains are ever put into a query. Searches that match message text ("Sign in with Google") leave out the Google and Microsoft alert senders, whose notices the alert searches already cover.
 
 ### Grouping and classification
 - **Personal mail is ignored:** senders on a freemail list (gmail.com, outlook.com, …) are people, not services; their messages are never stored.
@@ -231,6 +231,8 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 - **Newsletter platforms** (Substack, Beehiiv, Ghost, Medium, Buttondown) are grouped per publication by display name; the item keeps the platform domain.
 - **Stored per email:** site, category, date (day only), registrable sender domain, and a SHA-256 hash of the message id for de-duplication. Never the subject, the sender address or the message id itself.
 - Sender domain → registrable domain via the PSL, then an alias table (e.g. `accounts.google.com` → Google; email-service relay domains → the brand from the display name).
+- **Site names:** a brand-name table first (`github.com` → GitHub), then the cleaned display name, then the domain's first label, capitalised (labels of up to three letters as acronyms). Connectors often give only the address, so the table matters. Mail domains are aliased to the site (`redditmail.com` → reddit.com).
+- **Connected apps and sites:** a connected app whose name matches a site item ("OpenAI" ↔ openai.com) links to it. The site becomes an account (at least as confident as the app) and records `signed_in_with`. Both stay separate items: the app's access is revoked at the provider, the account is handled at the site.
 - Subject keyword categories:
   - `welcome`, `verify` → `account`,
   - `receipt`, `subscription` → `subscription`,
