@@ -68,6 +68,14 @@ impl AccountType {
     }
 }
 
+/// Confidence of a connected app the provider names ("You shared some Google
+/// Account data with Example"). A site item with such an app is at least as
+/// sure: signing in with Google there created the account.
+pub const NAMED_APP_CONFIDENCE: u8 = 85;
+
+/// Confidence of a provider alert that names no app ("Security alert").
+pub const UNNAMED_ALERT_CONFIDENCE: u8 = 50;
+
 /// Confidence (0–100) that a site item is a real account, from its evidence.
 pub fn site_confidence<'a>(categories: impl IntoIterator<Item = &'a Category>) -> u8 {
     let mut weights: Vec<u8> = categories
@@ -109,6 +117,11 @@ pub struct Account {
     pub label: Option<String>,
     /// Provider (`google`, `microsoft`) for connected apps and sign-ins.
     pub provider: Option<String>,
+    /// For a site: the provider the user signed in with there, when a
+    /// connected app of the same name was found. The app stays its own item
+    /// (its access is revoked at the provider, the account at the site).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in_with: Option<String>,
     /// Confidence 0–100.
     pub confidence: u8,
     /// Earliest evidence date (YYYY-MM-DD).

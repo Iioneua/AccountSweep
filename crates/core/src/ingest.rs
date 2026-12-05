@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::classify::{
-    SenderClass, classify_sender, classify_subject, date_from_gmail_id, is_alert_sender,
-    match_alert, parse_date, parse_from, provider_domain, registrable_domain,
+    SenderClass, app_site_name, classify_sender, classify_subject, date_from_gmail_id,
+    is_alert_sender, match_alert, parse_date, parse_from, provider_domain, registrable_domain,
 };
 use crate::error::{Error, Result};
 use crate::flow::{self, CONSENT_KEY};
@@ -240,7 +240,7 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             };
             let site = match (&alert.label, kind) {
                 (Some(label), AccountType::SignIn) => format!("{provider_name} sign-in: {label}"),
-                (Some(label), _) => label.clone(),
+                (Some(label), _) => app_site_name(label, r),
                 (None, AccountType::SignIn) => format!("{provider_name} sign-ins"),
                 (None, _) => format!("{provider_name} connected apps (review)"),
             };

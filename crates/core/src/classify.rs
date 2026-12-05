@@ -185,13 +185,57 @@ fn site_name(display: &str, domain: Option<&str>) -> Option<String> {
     (!name.is_empty() && !is_generic_name(name)).then(|| name.to_string())
 }
 
-fn name_from_domain(domain: &str) -> String {
+/// The site name for a domain: its brand name from `senders.toml`, else its
+/// first label capitalised ("shop.example" → "Shop"). A label of up to three
+/// letters is taken as an acronym ("esi.dz" → "ESI").
+pub fn domain_name(domain: &str, rules: &Rules) -> String {
+    if let Some(name) = rules.senders.names.get(domain) {
+        return name.clone();
+    }
     let label = domain.split('.').next().unwrap_or(domain);
+    if (1..=3).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return label.to_ascii_uppercase();
+    }
     let mut chars = label.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => domain.to_string(),
     }
+}
+
+/// The registrable domain of `name` when it is a host name under a known
+/// public suffix ("binance.com", "mail.openai.com"). Names that only look
+/// like one ("Node.js") give `None`.
+fn as_known_domain(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let known =
+        is_valid_host(&lower) && psl::suffix(lower.as_bytes()).is_some_and(|s| s.is_known());
+    known.then(|| registrable_domain(&lower))
+}
+
+/// The site name for a connected app. Google sometimes names an app by its
+/// domain ("binance.com"); that becomes the site's name ("Binance"), so the
+/// app and the account read the same. Other names are kept as given.
+pub fn app_site_name(label: &str, rules: &Rules) -> String {
+    match as_known_domain(label) {
+        Some(domain) => {
+            let domain = rules.senders.aliases.get(&domain).unwrap_or(&domain);
+            domain_name(domain, rules)
+        }
+        None => label.to_string(),
+    }
+}
+
+/// A key for matching a connected app to a site item by name: lowercase
+/// letters and digits only, and a domain counts as its first label, so
+/// "OpenAI", "openai.com" and "Open AI" all give `openai`. `None` when fewer
+/// than three characters are left, too little to match safely.
+pub fn match_key(name: &str) -> Option<String> {
+    let base = as_known_domain(name)
+        .and_then(|d| d.split('.').next().map(str::to_string))
+        .unwrap_or_else(|| name.to_string());
+    let key = alnum_lower(&base);
+    (key.len() >= 3).then_some(key)
 }
 
 /// Decide which site a sender belongs to.
@@ -222,7 +266,7 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
                 site,
             },
             None => SenderClass::Site {
-                site: name_from_domain(&registrable),
+                site: domain_name(&registrable, rules),
                 domain: Some(registrable),
             },
         };
@@ -233,11 +277,20 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
         .get(&registrable)
         .cloned()
         .unwrap_or(registrable);
-    let site = sender
-        .display_name
-        .as_deref()
-        .and_then(|n| site_name(n, Some(&domain)))
-        .unwrap_or_else(|| name_from_domain(&domain));
+    // A known brand name wins over display names, so every item of a site
+    // gets the same name whichever email created it.
+    let site = rules
+        .senders
+        .names
+        .get(&domain)
+        .cloned()
+        .or_else(|| {
+            sender
+                .display_name
+                .as_deref()
+                .and_then(|n| site_name(n, Some(&domain)))
+        })
+        .unwrap_or_else(|| domain_name(&domain, rules));
     SenderClass::Site {
         domain: Some(domain),
         site,
@@ -472,6 +525,69 @@ mod tests {
             "Informed Example"
         );
         assert_eq!(site_of("Notifications <hi@shop.example>"), "Shop");
+    }
+
+    #[test]
+    fn names_without_a_display_name_come_from_the_domain() {
+        // Connectors often give only the address.
+        assert_eq!(site_of("hello@mail.shop.example"), "Shop");
+        assert_eq!(site_of("noreply@github.com"), "GitHub", "brand name table");
+        assert_eq!(
+            site_of("academy@hackthebox.com"),
+            "Hack The Box",
+            "brand name table"
+        );
+        assert_eq!(site_of("shellmates@abc.example"), "ABC", "short label");
+        assert_eq!(site_of("hi@x1y.example"), "X1y", "digits are not acronyms");
+        assert_eq!(site_of("hi@box.com"), "Box", "the table wins over the rule");
+    }
+
+    #[test]
+    fn mail_domains_are_aliased_to_the_site() {
+        let r = rules();
+        for (from, domain, site) in [
+            ("noreply@redditmail.com", "reddit.com", "Reddit"),
+            ("hackers@hackerrankmail.com", "hackerrank.com", "HackerRank"),
+            ("notify@mail.notion.so", "notion.com", "Notion"),
+        ] {
+            assert_eq!(
+                classify_sender(&sender(from), r),
+                SenderClass::Site {
+                    domain: Some(domain.into()),
+                    site: site.into()
+                },
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_brand_name_wins_over_the_display_name() {
+        assert_eq!(site_of("GitHub Team <noreply@github.com>"), "GitHub");
+        assert_eq!(
+            site_of("Hack The Box Academy <academy@hackthebox.com>"),
+            "Hack The Box"
+        );
+    }
+
+    #[test]
+    fn apps_named_by_their_domain_get_the_site_name() {
+        let r = rules();
+        assert_eq!(app_site_name("openai.com", r), "OpenAI");
+        assert_eq!(app_site_name("binance.com", r), "Binance");
+        assert_eq!(app_site_name("Example Planner", r), "Example Planner");
+        assert_eq!(app_site_name("Node.js", r), "Node.js", "not a known suffix");
+    }
+
+    #[test]
+    fn match_keys_ignore_case_spacing_and_the_domain_suffix() {
+        assert_eq!(match_key("OpenAI").as_deref(), Some("openai"));
+        assert_eq!(match_key("openai.com").as_deref(), Some("openai"));
+        assert_eq!(match_key("mail.openai.com").as_deref(), Some("openai"));
+        assert_eq!(match_key("Open AI").as_deref(), Some("openai"));
+        assert_eq!(match_key("Example Mag").as_deref(), Some("examplemag"));
+        assert_eq!(match_key("X"), None, "too short to match safely");
+        assert_eq!(match_key("x.com"), None);
     }
 
     #[test]

@@ -80,6 +80,9 @@ pub const MAX_DISCOVERY_BASE_LEN: usize = 300;
 /// cap keeps discovery queries shorter (about 1,100 characters).
 pub const MAX_DISCOVERY_QUERY_LEN: usize = 1300;
 
+/// Longest brand name in the `names` table of `senders.toml`.
+pub const MAX_BRAND_NAME_LEN: usize = 60;
+
 /// Most rounds a discovery query may run.
 pub const MAX_ROUNDS: u32 = 5;
 
@@ -145,6 +148,9 @@ pub struct Senders {
     pub platforms: BTreeSet<String>,
     /// Sending domain → site domain.
     pub aliases: BTreeMap<String, String>,
+    /// Site domain → brand name, for brands a domain doesn't spell
+    /// ("GitHub", "Hack The Box").
+    pub names: BTreeMap<String, String>,
 }
 
 /// A subject phrase list for one category.
@@ -214,6 +220,7 @@ struct SendersFile {
     relays: Vec<String>,
     platforms: Vec<String>,
     aliases: BTreeMap<String, String>,
+    names: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +316,26 @@ impl Rules {
                 "senders.toml: platform '{bad}' must be a lowercase domain ([a-z0-9.-])"
             ));
         }
+        for (from, to) in &s.aliases {
+            if let Some(bad) = [from, to].into_iter().find(|d| !is_query_safe_domain(d)) {
+                return Err(format!(
+                    "senders.toml: alias '{bad}' must be a lowercase domain ([a-z0-9.-])"
+                ));
+            }
+        }
+        for (domain, name) in &s.names {
+            if !is_query_safe_domain(domain) {
+                return Err(format!(
+                    "senders.toml: name key '{domain}' must be a lowercase domain ([a-z0-9.-])"
+                ));
+            }
+            let len = name.chars().count();
+            if name.trim() != name || !(1..=MAX_BRAND_NAME_LEN).contains(&len) {
+                return Err(format!(
+                    "senders.toml: name for '{domain}' must be 1-{MAX_BRAND_NAME_LEN} characters without surrounding spaces"
+                ));
+            }
+        }
         for rule in &sub.category {
             if let Some(bad) = rule.contains.iter().find(|p| !is_lower_ascii_phrase(p)) {
                 return Err(format!(
@@ -345,6 +372,7 @@ impl Rules {
                 relays: s.relays.into_iter().collect(),
                 platforms: s.platforms.into_iter().collect(),
                 aliases: s.aliases,
+                names: s.names,
             },
             categories: sub.category,
             alerts: sub.alert,
@@ -528,6 +556,19 @@ mod tests {
             }
         }
         assert!(checked >= 1, "social_signins is a full-text search");
+    }
+
+    #[test]
+    fn brand_names_are_validated() {
+        let senders = |names: &str| {
+            format!("freemail = []\nrelays = []\nplatforms = []\n[aliases]\n[names]\n{names}")
+        };
+        let parse = |names: &str| Rules::parse(QUERIES_TOML, &senders(names), SUBJECTS_TOML);
+        assert!(parse("\"shop.example\" = \"Example Shop\"").is_ok());
+        assert!(parse("\"Shop.example\" = \"Example Shop\"").is_err());
+        assert!(parse("\"shop.example\" = \"\"").is_err());
+        assert!(parse("\"shop.example\" = \" Example\"").is_err());
+        assert!(parse(&format!("\"shop.example\" = \"{}\"", "x".repeat(61))).is_err());
     }
 
     #[test]

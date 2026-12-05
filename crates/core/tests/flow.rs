@@ -359,6 +359,60 @@ fn senders_found_by_discovery_searches_stay_excluded() {
 }
 
 #[test]
+fn a_site_with_a_matching_connected_app_is_an_account() {
+    let (_home, store) = consented("linked-app");
+    let shared = |n: u32, app: &str| {
+        format!(
+            r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"google_alerts","items":[
+            {{"message_id":"<g{n}@google.example>","from":"Google <noreply-accounts@google.com>","subject":"You shared some Google Account data with {app}"}}]}}"#
+        )
+    };
+    let newsletter = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"newsletters","items":[
+        {"message_id":"<n1@mag.example>","from":"Example Mag <news@mag.example>"},
+        {"message_id":"<n2@cafe.example>","from":"Example Cafe <news@cafe.example>"},
+        {"message_id":"<n3@other.example>","from":"Other News <news@other.example>"}]}"#;
+    let find = |site: &str| {
+        store
+            .accounts()
+            .expect("accounts")
+            .into_iter()
+            .find(|a| a.site == site && a.provider.is_none())
+            .unwrap_or_else(|| panic!("missing {site}"))
+    };
+
+    // App first, then the site's mail.
+    ingest::ingest(&store, Kind::GmailHeaders, &shared(1, "Example Mag")).expect("app");
+    ingest::ingest(&store, Kind::GmailHeaders, newsletter).expect("newsletter");
+    let mag = find("Example Mag");
+    assert_eq!(mag.kind, AccountType::Account, "{mag:?}");
+    assert_eq!(mag.confidence, 85);
+    assert_eq!(mag.signed_in_with.as_deref(), Some("google"));
+
+    // Site mail first, then the app: matched by name, case and spaces aside.
+    assert_eq!(find("Example Cafe").kind, AccountType::Newsletter);
+    ingest::ingest(&store, Kind::GmailHeaders, &shared(2, "example cafe")).expect("app");
+    let cafe = find("Example Cafe");
+    assert_eq!(
+        (cafe.kind, cafe.signed_in_with.as_deref()),
+        (AccountType::Account, Some("google"))
+    );
+
+    // No app, no change; and the apps stay their own items.
+    let other = find("Other News");
+    assert_eq!(
+        (other.kind, other.signed_in_with),
+        (AccountType::Newsletter, None)
+    );
+    let apps = store
+        .accounts()
+        .expect("accounts")
+        .into_iter()
+        .filter(|a| a.kind == AccountType::ThirdPartyApp)
+        .count();
+    assert_eq!(apps, 2);
+}
+
+#[test]
 fn grouping_and_classification_match_expectations() {
     let (_home, store) = consented("grouping");
     for q in &rules().queries {
@@ -385,6 +439,12 @@ fn grouping_and_classification_match_expectations() {
         "subdomain grouped"
     );
     assert_eq!(notes.kind, AccountType::Account);
+    assert_eq!(
+        notes.signed_in_with.as_deref(),
+        Some("google"),
+        "the connected app of the same name is linked"
+    );
+    assert_eq!(find("Example Shop").signed_in_with, None);
 
     let game = find("Example Game");
     assert_eq!(game.domain, None, "relay mail has no known domain");
