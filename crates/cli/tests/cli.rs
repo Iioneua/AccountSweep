@@ -274,6 +274,21 @@ fn ingest_errors_are_enveloped_and_do_not_echo_content() {
     assert_eq!(env["error"]["code"], "UNKNOWN_KIND");
 }
 
+/// Windows PowerShell 5.1 puts a UTF-8 byte-order mark in front of text it
+/// pipes to a program (`@'…'@ | accountsweep ingest …`), and CRLF line ends.
+#[test]
+fn ingest_accepts_what_windows_powershell_pipes() {
+    let mut s = AgentSession::new("bom");
+    s.call(&["answer", "consent", "yes"], None);
+    let input = format!(
+        "\u{feff}{}\r\n",
+        sweep_file("signups").replace('\n', "\r\n")
+    );
+    let env = s.call(&["ingest", "--kind", "gmail_headers"], Some(&input));
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["data"]["stored"], 4, "{env}");
+}
+
 #[test]
 fn purge_needs_confirmation_then_deletes() {
     let mut s = AgentSession::new("purge");

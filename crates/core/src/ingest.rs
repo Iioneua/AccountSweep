@@ -112,8 +112,10 @@ fn gmail_validator() -> &'static jsonschema::Validator {
     })
 }
 
-/// Ingest stdin text of the given kind.
+/// Ingest stdin text of the given kind. A leading byte-order mark is
+/// ignored: Windows PowerShell 5.1 adds one to text it pipes to a program.
 pub fn ingest(store: &Store, kind: Kind, input: &str) -> Result<IngestReport> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
         return Err(Error::coded(
             ErrorCode::ConsentRequired,
