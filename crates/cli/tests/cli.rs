@@ -160,10 +160,10 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
 
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
-    assert!(i["say"].as_str().expect("say").contains("Found 10 items"));
+    assert!(i["say"].as_str().expect("say").contains("Found 11 items"));
 
     let list = s.call(&["list"], None);
-    assert_eq!(list["data"]["total"], 10);
+    assert_eq!(list["data"]["total"], 11);
 
     assert!(
         s.bytes <= TOKEN_BUDGET_BYTES,

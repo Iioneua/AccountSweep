@@ -213,7 +213,7 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             continue;
         };
         let subject = h.subject.as_deref();
-        if subject.is_none() && is_alert_sender(&sender.host, r) {
+        if subject.is_none() && is_alert_sender(&sender, r) {
             report.ignored_no_subject += 1;
             continue;
         }
@@ -226,7 +226,7 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
         let message_hash = sha256_hex(&h.message_id, 32);
         let sender_domain = registrable_domain(&sender.host);
 
-        if let Some(alert) = subject.and_then(|s| match_alert(&sender.host, s, r)) {
+        if let Some(alert) = subject.and_then(|s| match_alert(&sender, s, r)) {
             let kind = match alert.kind {
                 AlertKind::ThirdPartyApp => AccountType::ThirdPartyApp,
                 AlertKind::SignIn => AccountType::SignIn,

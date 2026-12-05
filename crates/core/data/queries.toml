@@ -15,6 +15,24 @@
 #                "date". Ask only where the tool needs them: every field costs
 #                agent tokens per result. A missing date is read from the
 #                Gmail message ID.
+#
+# Order matters: the agent runs searches in this order, and a message is
+# stored only the first time it is seen. Alert searches come first because
+# they send subjects, which other searches don't.
+
+[[query]]
+id = "google_alerts"
+category = "security_alert"
+max_results = 60
+also_send = ["subject"]
+q = 'from:(no-reply@accounts.google.com OR noreply-accounts@google.com)'
+
+[[query]]
+id = "microsoft_alerts"
+category = "security_alert"
+max_results = 30
+also_send = ["subject"]
+q = 'from:account-security-noreply@accountprotection.microsoft.com'
 
 [[query]]
 id = "signups"
@@ -45,17 +63,3 @@ id = "social_signins"
 category = "welcome"
 max_results = 30
 q = '"Sign in with Google" OR "Sign in with Apple" OR "Log in with Facebook" OR "Continue with Google"'
-
-[[query]]
-id = "google_alerts"
-category = "security_alert"
-max_results = 40
-also_send = ["subject"]
-q = 'from:no-reply@accounts.google.com'
-
-[[query]]
-id = "microsoft_alerts"
-category = "security_alert"
-max_results = 30
-also_send = ["subject"]
-q = 'from:account-security-noreply@accountprotection.microsoft.com'

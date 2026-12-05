@@ -29,12 +29,25 @@ name = "newsletter"
 contains = ["newsletter", "digest", "weekly update", "this week"]
 
 # Security alerts from account providers. Matched only when the sender host is
-# exactly `sender_host`. Each rule uses one of:
+# exactly `sender_host` (and, if set, the part before `@` is exactly
+# `sender_local`: use it for hosts like google.com that also send other mail).
+# Each rule uses one of:
 #   suffix   = text that ends the subject; the text before it is the app/device name
 #   prefix   = text that starts the subject; the text after it is the app/device name
 #   contains = phrase anywhere; no name captured
 # `type` is third_party_app or sign_in. Rules are tried in order.
+# Mail from these senders is classified by subject only, so searches that
+# return it must ask for the subject (`also_send` in queries.toml).
 # NOTE: exact subject wording must be confirmed on real samples (SPEC risk R4).
+
+# Seen on real mail (2026-11): sent when the user picks "Sign in with Google"
+# on a site, so the site name is a connected app.
+[[alert]]
+provider = "google"
+sender_host = "google.com"
+sender_local = "noreply-accounts"
+type = "third_party_app"
+prefix = "you shared some google account data with "
 
 [[alert]]
 provider = "google"

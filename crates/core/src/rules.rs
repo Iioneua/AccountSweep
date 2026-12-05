@@ -140,6 +140,8 @@ pub struct AlertRule {
     pub provider: String,
     /// Exact sender host the rule applies to.
     pub sender_host: String,
+    /// Exact local part (before `@`), for hosts that also send other mail.
+    pub sender_local: Option<String>,
     /// What the alert reveals.
     #[serde(rename = "type")]
     pub kind: AlertKind,
@@ -246,6 +248,14 @@ impl Rules {
             }
         }
         for rule in &sub.alert {
+            let sender_parts = std::iter::once(&rule.sender_host).chain(&rule.sender_local);
+            for part in sender_parts {
+                if !is_lower_ascii_phrase(part) || part.contains(['@', ' ']) {
+                    return Err(format!(
+                        "subjects.toml: alert sender '{part}' must be lowercase ASCII without '@' or spaces"
+                    ));
+                }
+            }
             let matchers = [&rule.suffix, &rule.prefix, &rule.contains];
             let set: Vec<&String> = matchers.iter().filter_map(|m| m.as_ref()).collect();
             if set.len() != 1 {

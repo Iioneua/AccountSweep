@@ -99,7 +99,7 @@ fn full_basic_sweep_follows_the_state_machine() {
     let i = flow::next(&store).expect("next");
     assert_eq!(i.phase, Phase::Report);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 10 items"), "summary: {}", i.say());
+    assert!(i.say().contains("Found 11 items"), "summary: {}", i.say());
 }
 
 #[test]
@@ -150,20 +150,38 @@ fn grouping_and_classification_match_expectations() {
         .iter()
         .filter(|a| a.kind == AccountType::ThirdPartyApp)
         .collect();
-    assert_eq!(apps.len(), 3, "{apps:#?}");
-    assert!(
+    assert_eq!(apps.len(), 4, "{apps:#?}");
+    let app = |label: &str| {
         apps.iter()
-            .any(|a| a.label.as_deref() == Some("Example Notes")
-                && a.provider.as_deref() == Some("google"))
+            .find(|a| a.label.as_deref() == Some(label) && a.provider.as_deref() == Some("google"))
+            .unwrap_or_else(|| panic!("missing app {label}: {apps:#?}"))
+    };
+    let notes_app = app("Example Notes");
+    assert_eq!(
+        (
+            notes_app.first_seen.as_deref(),
+            notes_app.last_seen.as_deref()
+        ),
+        (Some("2022-03-03"), Some("2024-02-02")),
+        "grant alert and shared-data notice are one item"
     );
+    let planner = app("Example Planner");
+    assert_eq!(planner.site, "Example Planner");
+    assert_eq!(planner.first_seen.as_deref(), Some("2023-05-20"));
     assert!(
         apps.iter()
             .any(|a| a.provider.as_deref() == Some("microsoft"))
     );
+    assert!(
+        accounts
+            .iter()
+            .all(|a| a.domain.as_deref() != Some("google.com") || a.provider.is_some()),
+        "no generic Google site item: {accounts:#?}"
+    );
 
     // Personal mail is never stored.
     assert!(accounts.iter().all(|a| !a.site.contains("Alice")));
-    assert_eq!(accounts.len(), 10);
+    assert_eq!(accounts.len(), 11);
 }
 
 #[test]

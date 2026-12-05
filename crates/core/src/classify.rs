@@ -6,11 +6,13 @@
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use time::{Date, OffsetDateTime};
 
-use crate::rules::{AlertKind, Category, Rules};
+use crate::rules::{AlertKind, AlertRule, Category, Rules};
 
-/// A parsed `From` header.
+/// A parsed `From` header. Kept in memory only, never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sender {
+    /// Lowercase local part (before `@`), used only to match alert senders.
+    pub local: String,
     /// Lowercase sender host (part after `@`).
     pub host: String,
     /// Display name, if any (cleaned).
@@ -56,12 +58,13 @@ pub fn parse_from(from: &str) -> Option<Sender> {
         }
         None => (None, from),
     };
-    let (_, host) = addr.trim().rsplit_once('@')?;
+    let (local, host) = addr.trim().rsplit_once('@')?;
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if !is_valid_host(&host) {
         return None;
     }
     Some(Sender {
+        local: local.trim().to_ascii_lowercase(),
         host,
         display_name: name.and_then(clean_name),
     })
@@ -157,12 +160,20 @@ pub struct AlertMatch {
     pub label: Option<String>,
 }
 
-/// Recognise a security alert from its sender host and subject.
-pub fn match_alert(sender_host: &str, subject: &str, rules: &Rules) -> Option<AlertMatch> {
+fn rule_covers(rule: &AlertRule, sender: &Sender) -> bool {
+    rule.sender_host == sender.host
+        && rule
+            .sender_local
+            .as_ref()
+            .is_none_or(|local| *local == sender.local)
+}
+
+/// Recognise a security alert from its sender and subject.
+pub fn match_alert(sender: &Sender, subject: &str, rules: &Rules) -> Option<AlertMatch> {
     // ASCII lowercasing keeps byte offsets identical, so captures can be sliced
     // from the original subject (preserving the app name's case).
     let lower = subject.to_ascii_lowercase();
-    for rule in rules.alerts.iter().filter(|r| r.sender_host == sender_host) {
+    for rule in rules.alerts.iter().filter(|r| rule_covers(r, sender)) {
         let label = if let Some(suffix) = &rule.suffix {
             if !lower.ends_with(suffix.as_str()) {
                 continue;
@@ -192,8 +203,8 @@ pub fn match_alert(sender_host: &str, subject: &str, rules: &Rules) -> Option<Al
 
 /// Whether any alert rule covers this sender. Mail from these senders is
 /// classified by its subject, so it can't be placed without one.
-pub fn is_alert_sender(sender_host: &str, rules: &Rules) -> bool {
-    rules.alerts.iter().any(|r| r.sender_host == sender_host)
+pub fn is_alert_sender(sender: &Sender, rules: &Rules) -> bool {
+    rules.alerts.iter().any(|r| rule_covers(r, sender))
 }
 
 /// Site domain of an alert provider.
@@ -272,6 +283,7 @@ mod tests {
         assert_eq!(
             sender("Example Shop <no-reply@shop.example>"),
             Sender {
+                local: "no-reply".into(),
                 host: "shop.example".into(),
                 display_name: Some("Example Shop".into())
             }
@@ -346,8 +358,9 @@ mod tests {
     #[test]
     fn recognises_google_alerts_and_keeps_app_name_case() {
         let r = rules();
+        let google = sender("Google <no-reply@accounts.google.com>");
         let m = match_alert(
-            "accounts.google.com",
+            &google,
             "Example Notes was granted access to your Google Account",
             r,
         )
@@ -355,14 +368,32 @@ mod tests {
         assert_eq!(m.kind, AlertKind::ThirdPartyApp);
         assert_eq!(m.label.as_deref(), Some("Example Notes"));
 
-        let m = match_alert("accounts.google.com", "New sign-in on Windows", r).expect("matches");
+        let m = match_alert(&google, "New sign-in on Windows", r).expect("matches");
         assert_eq!(m.kind, AlertKind::SignIn);
         assert_eq!(m.label.as_deref(), Some("Windows"));
 
-        let m = match_alert("accounts.google.com", "Security alert", r).expect("matches");
+        let m = match_alert(&google, "Security alert", r).expect("matches");
         assert_eq!(m.label, None);
 
-        assert_eq!(match_alert("shop.example", "Security alert", r), None);
+        let shop = sender("Shop <security@shop.example>");
+        assert_eq!(match_alert(&shop, "Security alert", r), None);
+    }
+
+    #[test]
+    fn recognises_shared_account_data_notices_by_exact_sender() {
+        let r = rules();
+        let subject = "You shared some Google Account data with Example Planner";
+        let m = match_alert(&sender("Google <noreply-accounts@google.com>"), subject, r)
+            .expect("matches");
+        assert_eq!(m.kind, AlertKind::ThirdPartyApp);
+        assert_eq!(m.provider, "google");
+        assert_eq!(m.label.as_deref(), Some("Example Planner"));
+
+        // Other google.com senders are not alert senders.
+        let other = sender("Google Payments <payments-noreply@google.com>");
+        assert_eq!(match_alert(&other, subject, r), None);
+        assert!(!is_alert_sender(&other, r));
+        assert!(is_alert_sender(&sender("<noreply-accounts@google.com>"), r));
     }
 
     #[test]
