@@ -66,9 +66,13 @@ enum Command {
     },
     /// List what was found.
     List {
-        /// Show at most this many items (agent mode defaults to 20).
+        /// Show at most this many items (agent mode defaults to 20 and may
+        /// show fewer to stay small; follow `next_page` for the rest).
         #[arg(long)]
         limit: Option<usize>,
+        /// Skip this many items first (for paging).
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Show one item in detail.
     Show {
@@ -258,9 +262,14 @@ struct CompactItem<'a> {
 #[derive(Serialize)]
 struct CompactList<'a> {
     total: usize,
+    offset: usize,
     shown: usize,
+    /// Items after this page.
     more: usize,
     items: Vec<CompactItem<'a>>,
+    /// Command (argv) that prints the next page, when `more` > 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page: Option<Vec<String>>,
 }
 
 fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
@@ -315,10 +324,10 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 &report,
             )
         }
-        Command::List { limit } => {
+        Command::List { limit, offset } => {
             let store = open_store(cli)?;
             let accounts = store.accounts()?;
-            list_output(&accounts, *limit, mode)
+            list_output(&accounts, *limit, *offset, mode)
         }
         Command::Show { id } => {
             let store = open_store(cli)?;
@@ -433,14 +442,22 @@ fn read_stdin_limited() -> Result<String, Error> {
         .map_err(|_| Error::coded(ErrorCode::InvalidJson, "input is not valid UTF-8"))
 }
 
-fn list_output(accounts: &[Account], limit: Option<usize>, mode: Mode) -> Result<Output, Error> {
+fn list_output(
+    accounts: &[Account],
+    limit: Option<usize>,
+    offset: usize,
+    mode: Mode,
+) -> Result<Output, Error> {
     let total = accounts.len();
+    let offset = offset.min(total);
+    let rest = &accounts[offset..];
     let mut shown = limit
-        .unwrap_or(if mode == Mode::Agent { 20 } else { total })
-        .min(total);
-    // Agent output must stay under the size cap: shrink until it fits.
+        .unwrap_or(if mode == Mode::Agent { 20 } else { rest.len() })
+        .min(rest.len());
+    // Agent output must stay under the size cap: shrink until it fits, but
+    // always show at least one item so following `next_page` makes progress.
     let agent = loop {
-        let items = accounts[..shown]
+        let items = rest[..shown]
             .iter()
             .map(|a| CompactItem {
                 id: &a.id,
@@ -450,23 +467,37 @@ fn list_output(accounts: &[Account], limit: Option<usize>, mode: Mode) -> Result
                 last_seen: a.last_seen.as_deref(),
             })
             .collect();
+        let more = rest.len() - shown;
+        let next_page = (more > 0).then(|| {
+            ["accountsweep", "list", "--agent", "--offset"]
+                .into_iter()
+                .map(String::from)
+                .chain(std::iter::once((offset + shown).to_string()))
+                .collect()
+        });
         let value = to_value(&CompactList {
             total,
+            offset,
             shown,
-            more: total - shown,
+            more,
             items,
+            next_page,
         })?;
         let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(0);
-        if mode != Mode::Agent || size + 200 <= AGENT_OUTPUT_LIMIT || shown == 0 {
+        if mode != Mode::Agent || size + 200 <= AGENT_OUTPUT_LIMIT || shown <= 1 {
             break value;
         }
         shown -= 1;
     };
 
-    let full: Vec<&Account> = accounts.iter().take(limit.unwrap_or(total)).collect();
+    let full: Vec<&Account> = rest.iter().take(limit.unwrap_or(rest.len())).collect();
     let mut human = String::new();
     if total == 0 {
         human.push_str("Nothing found yet. Run `accountsweep next` to start.");
+    } else if full.is_empty() {
+        human.push_str(&format!(
+            "No items after the first {offset} ({total} in total)."
+        ));
     } else {
         human.push_str(&format!(
             "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}\n",
@@ -484,8 +515,12 @@ fn list_output(accounts: &[Account], limit: Option<usize>, mode: Mode) -> Result
                 a.last_seen.as_deref().unwrap_or("-"),
             ));
         }
-        if full.len() < total {
-            human.push_str(&format!("… {} more (use --limit)\n", total - full.len()));
+        let after = rest.len() - full.len();
+        if after > 0 {
+            human.push_str(&format!(
+                "… {after} more (use --offset {})\n",
+                offset + full.len()
+            ));
         }
     }
     Ok(Output {
