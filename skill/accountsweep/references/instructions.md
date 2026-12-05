@@ -50,7 +50,12 @@ For **each** query, in order:
    {"schema":"accountsweep.envelope.v1","command":"ingest","ok":true,
     "data":{"query_id":"signups","received":5,"stored":4,"ignored_personal":1,"ignored_unparsed":0,"ignored_no_subject":0,"items_total":4,"queries_left":6},"warnings":[]}
    ```
-4. After all queries, call `accountsweep next --agent` again.
+4. After all queries, call `accountsweep next --agent` again. It may return another `connector_read`:
+   - the searches that didn't fit in the first instruction;
+   - discovery searches, one at a time, whose `q` ends in `-from:(…)` with senders already found, e.g. `"q":"(category:updates) -from:(substack.com OR shop.example OR …)"`;
+   - the same `id` again with a longer exclusion list, when the last round was full. That's a new round, not a repeat: run it and ingest it with the same `query_id`.
+
+   Copy `q` exactly as given. Keep going until `next` returns something other than `connector_read`.
 
 If the connector isn't available or the user declines, run `accountsweep skip gmail --agent`.
 
