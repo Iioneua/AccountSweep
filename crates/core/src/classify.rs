@@ -82,10 +82,13 @@ pub enum SenderClass {
         /// Display name for the site.
         site: String,
     },
-    /// One publication on a newsletter platform (grouped by its name).
+    /// One publication on a newsletter platform.
     Publication {
         /// Registrable domain of the platform.
         platform: String,
+        /// What groups its mail: the publication's address on platforms
+        /// that send from one per publication, else its name in lowercase.
+        key: String,
         /// Publication name.
         site: String,
     },
@@ -193,14 +196,47 @@ pub fn domain_name(domain: &str, rules: &Rules) -> String {
         return name.clone();
     }
     let label = domain.split('.').next().unwrap_or(domain);
+    if label.is_empty() {
+        return domain.to_string();
+    }
+    label_name(label)
+}
+
+/// A name for a bare label: capitalised ("shop" → "Shop"), or in capitals
+/// when it is a word of up to three letters, taken as an acronym ("esi" →
+/// "ESI").
+fn label_name(label: &str) -> String {
     if (1..=3).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_alphabetic()) {
         return label.to_ascii_uppercase();
     }
     let mut chars = label.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => domain.to_string(),
+        None => String::new(),
     }
+}
+
+/// Addresses a newsletter platform sends its own mail from, besides the
+/// generic ones `is_generic_name` knows ("no-reply", "info", "support").
+const PLATFORM_OWN_ADDRESSES: [&str; 12] = [
+    "account", "accounts", "admin", "billing", "contact", "feedback", "hello", "help", "legal",
+    "mail", "privacy", "security",
+];
+
+/// The publication a platform address belongs to (`examplepub` for
+/// `examplepub@substack.com`), or `None` when the address is the
+/// platform's own (`no-reply`, `substack`) or doesn't look like a
+/// publication's.
+fn publication_address(local: &str, platform: &str) -> Option<String> {
+    let own = platform.split('.').next().unwrap_or(platform);
+    let valid = (3..=40).contains(&local.len())
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && local != own
+        && !PLATFORM_OWN_ADDRESSES.contains(&local)
+        && !is_generic_name(local);
+    valid.then(|| local.to_string())
 }
 
 /// The registrable domain of `name` when it is a host name under a known
@@ -255,17 +291,37 @@ pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
         };
     }
     if rules.senders.platforms.contains(&registrable) {
-        // Without a usable name the mail is from the platform itself.
         let name = sender
             .display_name
             .as_deref()
             .and_then(|n| site_name(n, Some(&registrable)));
-        return match name {
-            Some(site) => SenderClass::Publication {
+        // Platforms that send from one address per publication: the address
+        // groups its mail and names it when there is no display name (the
+        // Gmail connector gives bare addresses).
+        let address = if rules.senders.named_by_address.contains(&registrable) {
+            publication_address(&sender.local, &registrable)
+        } else {
+            None
+        };
+        return match (name, address) {
+            (Some(site), Some(key)) => SenderClass::Publication {
                 platform: registrable,
+                key,
                 site,
             },
-            None => SenderClass::Site {
+            (Some(site), None) => SenderClass::Publication {
+                platform: registrable,
+                key: site.to_lowercase(),
+                site,
+            },
+            (None, Some(key)) => SenderClass::Publication {
+                platform: registrable,
+                site: label_name(&key),
+                key,
+            },
+            // Without a name or a publication address, the mail is from the
+            // platform itself.
+            (None, None) => SenderClass::Site {
                 site: domain_name(&registrable, rules),
                 domain: Some(registrable),
             },
@@ -613,6 +669,7 @@ mod tests {
             classify_sender(&sender("Example Weekly <exampleweekly@substack.com>"), r),
             SenderClass::Publication {
                 platform: "substack.com".into(),
+                key: "exampleweekly".into(),
                 site: "Example Weekly".into()
             }
         );
@@ -620,6 +677,7 @@ mod tests {
             classify_sender(&sender("Example Letters <hi@mail.beehiiv.com>"), r),
             SenderClass::Publication {
                 platform: "beehiiv.com".into(),
+                key: "example letters".into(),
                 site: "Example Letters".into()
             }
         );
@@ -631,6 +689,42 @@ mod tests {
                 site: "Substack".into()
             }
         );
+    }
+
+    #[test]
+    fn publication_addresses_name_and_group_publications() {
+        let r = rules();
+        // A bare address (what the Gmail connector gives) still names the
+        // publication, and keys it like the same mail with a display name.
+        assert_eq!(
+            classify_sender(&sender("exampleweekly@substack.com"), r),
+            SenderClass::Publication {
+                platform: "substack.com".into(),
+                key: "exampleweekly".into(),
+                site: "Exampleweekly".into()
+            }
+        );
+        // A writer's name as display name: same key, so one item.
+        assert_eq!(
+            classify_sender(&sender("Alex Example <exampleweekly@substack.com>"), r),
+            SenderClass::Publication {
+                platform: "substack.com".into(),
+                key: "exampleweekly".into(),
+                site: "Alex Example".into()
+            }
+        );
+        // The platform's own addresses stay the platform.
+        for own in [
+            "no-reply", "noreply", "info", "hello", "substack", "support",
+        ] {
+            assert_eq!(
+                site_of(&format!("{own}@substack.com")),
+                "Substack",
+                "{own}@substack.com"
+            );
+        }
+        // Platforms not named by address keep needing a display name.
+        assert_eq!(site_of("examplepub@medium.com"), "Medium");
     }
 
     #[test]

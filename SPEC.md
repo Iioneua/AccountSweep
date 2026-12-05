@@ -228,7 +228,7 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 ### Grouping and classification
 - **Personal mail is ignored:** senders on a freemail list (gmail.com, outlook.com, …) are people, not services; their messages are never stored.
 - **Bulk-email relays** (SendGrid, Mailgun, Amazon SES, …) are grouped by the sender's display name, with the domain left unknown.
-- **Newsletter platforms** (Substack, Beehiiv, Ghost, Medium, Buttondown) are grouped per publication by display name; the item keeps the platform domain.
+- **Newsletter platforms** (Substack, Beehiiv, Ghost, Medium, Buttondown) are grouped per publication by display name; the item keeps the platform domain. Substack sends from one address per publication (`<publication>@substack.com`), so there the address groups the mail and names the publication when no display name comes with it.
 - **Stored per email:** site, category, date (day only), registrable sender domain, and a SHA-256 hash of the message id for de-duplication. Never the subject, the sender address or the message id itself.
 - Sender domain → registrable domain via the PSL, then an alias table (e.g. `accounts.google.com` → Google; email-service relay domains → the brand from the display name).
 - **Site names:** a brand-name table first (`github.com` → GitHub), then the cleaned display name, then the domain's first label, capitalised (labels of up to three letters as acronyms). Connectors often give only the address, so the table matters. Mail domains are aliased to the site (`redditmail.com` → reddit.com).

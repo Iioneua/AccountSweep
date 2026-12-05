@@ -277,11 +277,11 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             SenderClass::Site { domain: None, site } => {
                 (format!("site|relay:{}", site.to_lowercase()), site, None)
             }
-            SenderClass::Publication { platform, site } => (
-                format!("site|{platform}|{}", site.to_lowercase()),
+            SenderClass::Publication {
+                platform,
+                key,
                 site,
-                Some(platform),
-            ),
+            } => (format!("site|{platform}|{key}"), site, Some(platform)),
         };
         let category =
             subject

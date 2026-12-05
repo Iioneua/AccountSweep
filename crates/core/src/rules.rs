@@ -146,6 +146,9 @@ pub struct Senders {
     pub relays: BTreeSet<String>,
     /// Newsletter platforms; grouped by display name, platform domain kept.
     pub platforms: BTreeSet<String>,
+    /// Platforms whose sender addresses name the publication
+    /// (`<publication>@substack.com`); a subset of `platforms`.
+    pub named_by_address: BTreeSet<String>,
     /// Sending domain → site domain.
     pub aliases: BTreeMap<String, String>,
     /// Site domain → brand name, for brands a domain doesn't spell
@@ -219,6 +222,7 @@ struct SendersFile {
     freemail: Vec<String>,
     relays: Vec<String>,
     platforms: Vec<String>,
+    named_by_address: Vec<String>,
     aliases: BTreeMap<String, String>,
     names: BTreeMap<String, String>,
 }
@@ -316,6 +320,11 @@ impl Rules {
                 "senders.toml: platform '{bad}' must be a lowercase domain ([a-z0-9.-])"
             ));
         }
+        if let Some(bad) = s.named_by_address.iter().find(|d| !s.platforms.contains(d)) {
+            return Err(format!(
+                "senders.toml: named_by_address '{bad}' must also be in platforms"
+            ));
+        }
         for (from, to) in &s.aliases {
             if let Some(bad) = [from, to].into_iter().find(|d| !is_query_safe_domain(d)) {
                 return Err(format!(
@@ -371,6 +380,7 @@ impl Rules {
                 freemail: s.freemail.into_iter().collect(),
                 relays: s.relays.into_iter().collect(),
                 platforms: s.platforms.into_iter().collect(),
+                named_by_address: s.named_by_address.into_iter().collect(),
                 aliases: s.aliases,
                 names: s.names,
             },
@@ -561,7 +571,9 @@ mod tests {
     #[test]
     fn brand_names_are_validated() {
         let senders = |names: &str| {
-            format!("freemail = []\nrelays = []\nplatforms = []\n[aliases]\n[names]\n{names}")
+            format!(
+                "freemail = []\nrelays = []\nplatforms = []\nnamed_by_address = []\n[aliases]\n[names]\n{names}"
+            )
         };
         let parse = |names: &str| Rules::parse(QUERIES_TOML, &senders(names), SUBJECTS_TOML);
         assert!(parse("\"shop.example\" = \"Example Shop\"").is_ok());
@@ -569,6 +581,19 @@ mod tests {
         assert!(parse("\"shop.example\" = \"\"").is_err());
         assert!(parse("\"shop.example\" = \" Example\"").is_err());
         assert!(parse(&format!("\"shop.example\" = \"{}\"", "x".repeat(61))).is_err());
+    }
+
+    #[test]
+    fn platforms_named_by_address_must_be_platforms() {
+        let parse = |platforms: &str, named: &str| {
+            let senders = format!(
+                "freemail = []\nrelays = []\nplatforms = [{platforms}]\nnamed_by_address = [{named}]\n[aliases]\n[names]\n"
+            );
+            Rules::parse(QUERIES_TOML, &senders, SUBJECTS_TOML)
+        };
+        assert!(parse("\"letters.example\"", "\"letters.example\"").is_ok());
+        assert!(parse("\"letters.example\"", "\"other.example\"").is_err());
+        assert!(parse("", "\"letters.example\"").is_err());
     }
 
     #[test]
