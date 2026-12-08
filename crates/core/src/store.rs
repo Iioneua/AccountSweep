@@ -12,10 +12,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::classify::match_key;
+use crate::classify::{match_key, site_match_keys};
 use crate::error::Result;
 use crate::model::{
-    Account, AccountType, Breach, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE, site_confidence,
+    Account, AccountType, Breach, BreachMatch, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE,
+    site_confidence,
 };
 use crate::rules::{Category, rules};
 
@@ -589,7 +590,7 @@ impl Store {
     fn breaches_of(&self, id: &str) -> Result<Vec<Breach>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.name, c.title, c.domain, c.breach_date, c.added_date, c.pwn_count,
-                    c.data_classes, c.verified
+                    c.data_classes, c.verified, ab.match
              FROM account_breaches ab JOIN breach_catalog c ON c.name = ab.breach_name
              WHERE ab.account_id = ?1
              ORDER BY c.breach_date DESC, c.name ASC",
@@ -598,6 +599,7 @@ impl Store {
             .query_map([id], |r| {
                 let classes: String = r.get(6)?;
                 let pwn: i64 = r.get(5)?;
+                let matched: String = r.get(8)?;
                 Ok(Breach {
                     name: r.get(0)?,
                     title: r.get(1)?,
@@ -607,6 +609,7 @@ impl Store {
                     pwn_count: u64::try_from(pwn).unwrap_or(0),
                     data_classes: serde_json::from_str(&classes).unwrap_or_default(),
                     verified: r.get(7)?,
+                    matched_by: BreachMatch::parse(&matched),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -652,6 +655,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         last_seen: r.get(8)?,
         evidence: BTreeMap::new(),
         breaches: Vec::new(),
+        recommendation: None,
         status: r.get(9)?,
         signed_in_with: r.get(10)?,
     })
@@ -675,19 +679,14 @@ fn connected_apps(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<String, Str
 }
 
 /// The provider a site item's user signed in with, when a connected app has
-/// the same name as the site or its domain. A publication on a newsletter
-/// platform is matched by its own name only, not the platform's.
+/// the same name as the site or its domain.
 fn signed_in_with(
     apps: &BTreeMap<String, String>,
     site: &str,
     domain: Option<&str>,
 ) -> Option<String> {
-    let by_domain = domain
-        .filter(|d| !rules().senders.platforms.contains(*d))
-        .and_then(match_key);
-    [by_domain, match_key(site)]
+    site_match_keys(site, domain, rules())
         .into_iter()
-        .flatten()
         .find_map(|key| apps.get(&key).cloned())
 }
 

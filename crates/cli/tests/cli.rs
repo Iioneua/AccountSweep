@@ -231,6 +231,7 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let say = i["say"].as_str().expect("say");
     assert!(say.contains("Found 18 items"), "{say}");
     assert!(say.contains("2 of the 9 sites checked"), "{say}");
+    assert!(say.contains("Suggested: log out of 1"), "{say}");
     s.assert_within(SWEEP_BUDGET_BYTES, "the whole sweep");
 
     // The user asking for the list afterwards isn't part of the sweep.
@@ -243,6 +244,30 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
         .filter(|item| item["breaches"].as_u64().unwrap_or(0) > 0)
         .count();
     assert_eq!(breached, 2, "{list}");
+    let items = list["data"]["items"].as_array().expect("items");
+    assert!(items.iter().all(|item| item["rec"].is_string()), "{list}");
+
+    // "Why?" for the breached shop: a short prepared reason.
+    let shop = items
+        .iter()
+        .find(|item| item["site"] == "Example Shop")
+        .expect("shop");
+    let id = shop["id"].as_str().expect("id");
+    assert_eq!(shop["rec"], "logout");
+    let (why, _) = s.call_aside(&["explain", id], None);
+    assert_eq!(why["data"]["rec"], "logout", "{why}");
+    assert_eq!(why["data"]["code"], "BREACH_DOMAIN_PW", "{why}");
+    assert_eq!(why["data"]["advice"][0], "change_password", "{why}");
+    let reason = why["data"]["say"].as_str().expect("say");
+    assert!(reason.contains("2025-01-15"), "{reason}");
+
+    let home = s.home.arg();
+    let out = run(&["--agent", "--home", &home, "explain", "acc_000000000000"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        single_line(&out, "envelope.v1")["error"]["code"],
+        "NOT_FOUND"
+    );
 }
 
 #[test]

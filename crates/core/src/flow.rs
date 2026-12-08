@@ -4,7 +4,8 @@
 //! looks at what is stored and returns exactly one instruction (`next.v1`).
 //! Answers, ingests and skips are what move the sweep forward.
 //!
-//! So far: consent → sources → Gmail discovery → breach check → summary.
+//! So far: consent → sources → Gmail discovery → breach check → summary
+//! with recommendations.
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -12,6 +13,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Error, Result};
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::recommend::{self, Action, Advice};
 use crate::rules::{
     Category, ExtraField, MAX_DISCOVERY_QUERY_LEN, Query, is_query_safe_domain, rules,
 };
@@ -410,10 +412,45 @@ fn summary_text(store: &Store) -> Result<String> {
     } else {
         breach_text(&store.breach_counts()?)
     };
+    let mut accounts = store.accounts()?;
+    recommend::annotate(&mut accounts, recommend::today());
     Ok(format!(
-        "{} {breaches} Recommendations come in a later version. To see the full list yourself, run `accountsweep list` in a terminal.",
-        found_text(&s)
+        "{} {breaches} {} Ask me why for any item. To see the full list yourself, run `accountsweep list` in a terminal.",
+        found_text(&s),
+        suggestions_text(&accounts)
     ))
+}
+
+/// "Suggested: log out of 1 and change its password, revoke 2 apps, review
+/// 5, keep 10."
+fn suggestions_text(accounts: &[crate::model::Account]) -> String {
+    let counts = recommend::counts(accounts);
+    let logouts: Vec<_> = accounts
+        .iter()
+        .filter_map(|a| a.recommendation.as_ref())
+        .filter(|r| r.action == Action::Logout)
+        .collect();
+    let all_change_password = logouts
+        .iter()
+        .all(|r| r.advice.contains(&Advice::ChangePassword));
+    let parts: Vec<String> = Action::ALL
+        .iter()
+        .filter_map(|action| {
+            let n = *counts.get(action)?;
+            Some(match action {
+                Action::Logout if all_change_password => format!(
+                    "log out of {n} and change {} password{}",
+                    if n == 1 { "its" } else { "their" },
+                    if n == 1 { "" } else { "s" }
+                ),
+                Action::Logout => format!("log out of {n}"),
+                Action::Revoke => format!("revoke {n} app{}", if n == 1 { "" } else { "s" }),
+                Action::Review => format!("review {n}"),
+                Action::Keep => format!("keep {n}"),
+            })
+        })
+        .collect();
+    format!("Suggested: {}.", parts.join(", "))
 }
 
 /// What the breach check found. "No known breach" only means none is

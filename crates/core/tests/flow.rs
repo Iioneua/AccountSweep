@@ -12,6 +12,7 @@ use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
 use accountsweep_core::net::Fetch;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use accountsweep_core::recommend;
 use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
@@ -229,6 +230,79 @@ fn breach_check_matches_sites_by_domain() {
             .filter(|a| a.provider.is_some())
             .all(|a| a.breaches.is_empty())
     );
+}
+
+#[test]
+fn every_fixture_item_gets_a_recommendation() {
+    let (_home, store) = swept("recommend");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+
+    let mut got: Vec<(String, &str)> = accounts
+        .iter()
+        .map(|a| {
+            let r = a.recommendation.as_ref().expect("every item gets one");
+            (format!("{} ({})", a.site, a.kind.as_str()), r.code.as_str())
+        })
+        .collect();
+    got.sort();
+    let want = [
+        ("Example Bank (account)", "OK"),
+        // Last email 2023-11-02: more than 36 months before the date used.
+        ("Example Cloud (account)", "DORMANT"),
+        ("Example Deals (newsletter)", "OK"),
+        ("Example Game (account)", "DORMANT"),
+        ("Example Letters (newsletter)", "OK"),
+        ("Example Magazine (newsletter)", "OK"),
+        ("Example News (newsletter)", "OK"),
+        // The site was last active 2024-08-14, so the app it signs in with
+        // counts as used then: still more than 12 months ago.
+        ("Example Notes (account)", "OK"),
+        ("Example Notes (third_party_app)", "APP_STALE"),
+        ("Example Planner (third_party_app)", "APP_STALE"),
+        // Breached 2025-01-15 with passwords; first email 2021-03-02.
+        ("Example Shop (account)", "BREACH_DOMAIN_PW"),
+        // Breached 2019 without passwords.
+        ("Example Stream (subscription)", "BREACH_DOMAIN"),
+        ("Example Weekly (newsletter)", "OK"),
+        ("Exampledigest (newsletter)", "OK"),
+        ("Forum (account)", "DORMANT"),
+        (
+            "Google connected apps (review) (third_party_app)",
+            "PROVIDER_ALERTS",
+        ),
+        ("Google sign-in: Windows (sign_in)", "SIGNIN_ALERT"),
+        (
+            "Microsoft connected apps (review) (third_party_app)",
+            "PROVIDER_ALERTS",
+        ),
+    ];
+    let got: Vec<(&str, &str)> = got.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+    assert_eq!(got, want);
+
+    // Every reason is filled in: no placeholder left, no empty value.
+    for a in &accounts {
+        let say = &a.recommendation.as_ref().expect("one").say;
+        assert!(!say.contains(['{', '}']), "{say}");
+        assert!(!say.contains("()") && !say.contains("  "), "{say}");
+    }
+}
+
+#[test]
+fn summary_counts_the_suggestions() {
+    let (_home, store) = swept("suggest");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    let say = i.say();
+    // The breach rules don't depend on today's date; the others do.
+    assert!(
+        say.contains("Suggested: log out of 1 and change its password, revoke "),
+        "{say}"
+    );
+    assert!(say.contains("Ask me why for any item."), "{say}");
+    assert!(!say.contains("later version"), "{say}");
 }
 
 #[test]

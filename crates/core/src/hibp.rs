@@ -139,6 +139,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Vec<Breach>> {
                     .take(MAX_DATA_CLASSES)
                     .collect(),
                 verified: b.is_verified,
+                matched_by: None,
             })
         })
         .collect())
@@ -244,6 +245,7 @@ mod tests {
                 pwn_count: 1200,
                 data_classes: vec!["Email addresses".into(), "Passwords".into()],
                 verified: true,
+                matched_by: None,
             }]
         );
     }

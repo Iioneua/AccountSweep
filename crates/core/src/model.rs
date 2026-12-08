@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::recommend::Recommendation;
 use crate::rules::Category;
 
 /// What kind of item an account entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountType {
     /// An account the user signed up for.
@@ -136,6 +137,37 @@ pub struct Account {
     /// domain). Empty when none is known or the item has no domain.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub breaches: Vec<Breach>,
+    /// What AccountSweep suggests and why (see `recommend`). Computed when
+    /// items are read, not stored: it depends on today's date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<Recommendation>,
+}
+
+/// How a breach was matched to an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachMatch {
+    /// The site's registrable domain is the breached site's (Basic).
+    Domain,
+    /// The user's email address is in the breach (Advanced, per-email check).
+    Email,
+}
+
+impl BreachMatch {
+    /// Stable string form, as stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BreachMatch::Domain => "domain",
+            BreachMatch::Email => "email",
+        }
+    }
+
+    /// Parse the stored string form.
+    pub fn parse(s: &str) -> Option<Self> {
+        [BreachMatch::Domain, BreachMatch::Email]
+            .into_iter()
+            .find(|m| m.as_str() == s)
+    }
 }
 
 /// One breach from Have I Been Pwned's public catalog.
@@ -157,6 +189,10 @@ pub struct Breach {
     pub data_classes: Vec<String>,
     /// Whether HIBP verified the breach.
     pub verified: bool,
+    /// How it was matched to the item; `None` for a catalog entry not yet
+    /// matched to anything.
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<BreachMatch>,
 }
 
 /// Lowercase hex of SHA-256, truncated to `len` hex characters.

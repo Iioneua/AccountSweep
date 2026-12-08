@@ -15,6 +15,7 @@ use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::{Account, Breach};
 use accountsweep_core::net::Https;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
+use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::store::{self, Store};
 use accountsweep_core::{Error, schemas};
 use clap::{Parser, Subcommand};
@@ -85,6 +86,11 @@ enum Command {
         /// Item id (from `list`).
         id: String,
     },
+    /// Say what AccountSweep suggests for one item, and why.
+    Explain {
+        /// Item id (from `list`).
+        id: String,
+    },
     /// Show your Basic-mode consent, or reset it.
     Consent {
         /// Forget your answer; the tool will ask again before anything is read.
@@ -132,6 +138,7 @@ impl Command {
             Command::Breaches => "breaches",
             Command::List { .. } => "list",
             Command::Show { .. } => "show",
+            Command::Explain { .. } => "explain",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -267,6 +274,9 @@ struct CompactItem<'a> {
     /// Known breaches of the site (Have I Been Pwned).
     #[serde(skip_serializing_if = "is_zero")]
     breaches: usize,
+    /// Suggested action (`explain <id>` says why).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rec: Option<&'a str>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -356,16 +366,46 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             Output::same(human, &report)
         }
         Command::List { limit, offset } => {
-            let store = open_store(cli)?;
-            let accounts = store.accounts()?;
+            let accounts = recommended_accounts(&open_store(cli)?)?;
             list_output(&accounts, *limit, *offset, mode)
         }
         Command::Show { id } => {
-            let store = open_store(cli)?;
-            let account = store.account(id)?.ok_or_else(|| {
-                Error::coded(ErrorCode::NotFound, format!("no item with id '{id}'"))
-            })?;
+            let account = recommended_account(&open_store(cli)?, id)?;
             Output::same(human_account(&account), &account)
+        }
+        Command::Explain { id } => {
+            let account = recommended_account(&open_store(cli)?, id)?;
+            let r = account.recommendation.as_ref().ok_or_else(|| {
+                Error::coded(ErrorCode::Internal, "no recommendation rule matched")
+            })?;
+            #[derive(Serialize)]
+            struct Explained<'a> {
+                id: &'a str,
+                site: &'a str,
+                rec: Action,
+                code: &'a str,
+                say: &'a str,
+                #[serde(skip_serializing_if = "<[Advice]>::is_empty")]
+                advice: &'a [Advice],
+            }
+            Output::same(
+                format!(
+                    "{} ({})\nSuggested: {}. {}\n(reason code {})",
+                    account.site,
+                    account.id,
+                    action_label(r.action),
+                    r.say,
+                    r.code
+                ),
+                &Explained {
+                    id: &account.id,
+                    site: &account.site,
+                    rec: r.action,
+                    code: &r.code,
+                    say: &r.say,
+                    advice: &r.advice,
+                },
+            )
         }
         Command::Consent { reset } => {
             let store = open_store(cli)?;
@@ -458,6 +498,32 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
     }
 }
 
+/// All items, each with its recommendation.
+fn recommended_accounts(store: &Store) -> Result<Vec<Account>, Error> {
+    let mut accounts = store.accounts()?;
+    recommend::annotate(&mut accounts, recommend::today());
+    Ok(accounts)
+}
+
+/// One item with its recommendation (computed with all items: a connected
+/// app's use is also read from the site it signs in to).
+fn recommended_account(store: &Store, id: &str) -> Result<Account, Error> {
+    recommended_accounts(store)?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| Error::coded(ErrorCode::NotFound, format!("no item with id '{id}'")))
+}
+
+/// "log out", "revoke access", ... for people.
+fn action_label(action: Action) -> &'static str {
+    match action {
+        Action::Keep => "keep",
+        Action::Logout => "log out",
+        Action::Revoke => "revoke access",
+        Action::Review => "review",
+    }
+}
+
 fn read_stdin_limited() -> Result<String, Error> {
     let mut buf = Vec::new();
     std::io::stdin()
@@ -497,6 +563,7 @@ fn list_output(
                 conf: a.confidence,
                 last_seen: a.last_seen.as_deref(),
                 breaches: a.breaches.len(),
+                rec: a.recommendation.as_ref().map(|r| r.action.as_str()),
             })
             .collect();
         let more = rest.len() - shown;
@@ -532,13 +599,13 @@ fn list_output(
         ));
     } else {
         human.push_str(&format!(
-            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {}\n",
-            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST", "BREACHES"
+            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {:<8}  {}\n",
+            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST", "BREACHES", "SUGGESTED"
         ));
         for a in &full {
             let site: String = a.site.chars().take(32).collect();
             human.push_str(&format!(
-                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {}\n",
+                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {:<8}  {}\n",
                 a.id,
                 site,
                 a.kind.as_str(),
@@ -549,8 +616,12 @@ fn list_output(
                     0 => "-".to_string(),
                     n => n.to_string(),
                 },
+                a.recommendation
+                    .as_ref()
+                    .map_or("-", |r| action_label(r.action)),
             ));
         }
+        human.push_str("Run `accountsweep explain <id>` to see why an item has its suggestion.\n");
         let after = rest.len() - full.len();
         if after > 0 {
             human.push_str(&format!(
@@ -602,6 +673,16 @@ fn human_account(a: &Account) -> String {
     }
     if !a.breaches.is_empty() {
         s.push_str(&format!("  {}\n", hibp::ATTRIBUTION));
+    }
+    if let Some(r) = &a.recommendation {
+        s.push_str(&format!(
+            "  {:<11} {} ({})\n  {:<11} {}\n",
+            "suggested",
+            action_label(r.action),
+            r.code,
+            "why",
+            r.say
+        ));
     }
     s
 }

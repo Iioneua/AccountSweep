@@ -274,6 +274,16 @@ pub fn match_key(name: &str) -> Option<String> {
     (key.len() >= 3).then_some(key)
 }
 
+/// The keys a site item is matched to connected apps by (see [`match_key`]):
+/// its domain and its name. A publication on a newsletter platform is
+/// matched by its own name only, not the platform's.
+pub fn site_match_keys(site: &str, domain: Option<&str>, rules: &Rules) -> Vec<String> {
+    let by_domain = domain
+        .filter(|d| !rules.senders.platforms.contains(*d))
+        .and_then(match_key);
+    [by_domain, match_key(site)].into_iter().flatten().collect()
+}
+
 /// Decide which site a sender belongs to.
 pub fn classify_sender(sender: &Sender, rules: &Rules) -> SenderClass {
     let registrable = registrable_domain(&sender.host);
