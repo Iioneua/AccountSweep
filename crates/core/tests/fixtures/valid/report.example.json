@@ -1,0 +1,41 @@
+{
+  "schema": "accountsweep.report.v1",
+  "generated_at": "2026-12-08T12:00:00Z",
+  "version": "0.0.1",
+  "disclaimer": "AccountSweep can't make your accounts safe and may fail on some sites.",
+  "checks": {
+    "gmail": "done",
+    "breaches": { "status": "done", "catalog_date": "2026-12-08", "sites_checked": 2, "sites_breached": 1, "items_not_checked": 0 },
+    "news": { "status": "declined", "sites_searched": 0, "sites_with_news": 0, "sites_not_searched": 0 }
+  },
+  "counts": { "total": 2, "by_type": { "account": 2 }, "suggested": { "logout": 1, "keep": 1 } },
+  "plan": {
+    "status": "approved",
+    "decided_at": "2026-12-08T11:58:00Z",
+    "valid_until": "2026-12-09T11:58:00Z",
+    "steps": [
+      { "id": "acc_0123456789ab", "site": "Example Shop", "action": "logout", "text": "log out of Example Shop everywhere and change its password" }
+    ]
+  },
+  "next_steps": ["Change your password at Example Shop, and anywhere else you used the same password."],
+  "items": [
+    {
+      "id": "acc_0123456789ab", "site": "Example Shop", "type": "account", "domain": "shop.example",
+      "confidence": 90, "first_seen": "2021-03-02", "last_seen": "2025-06-01",
+      "suggested": "logout", "reason_code": "BREACH_DOMAIN_PW",
+      "reason": "Example Shop had a breach on 2025-01-15 that exposed passwords.",
+      "advice": ["change_password", "enable_2fa"], "chosen": "logout",
+      "breaches": [
+        { "title": "Example Shop", "date": "2025-01-15", "data_classes": ["Email addresses", "Passwords"], "verified": true, "match": "domain" }
+      ]
+    },
+    {
+      "id": "acc_ba9876543210", "site": "Example Bank", "type": "account", "domain": "bank.example",
+      "confidence": 80, "suggested": "keep", "reason_code": "OK", "reason": "Nothing found that needs a change.",
+      "news": [
+        { "about": "Example Bank", "title": "Example Bank customers report login problems", "url": "https://news.example/a", "outlet": "news.example", "seen_on": "2026-11-20", "tier": 2 }
+      ]
+    }
+  ],
+  "credits": ["Breach data: Have I Been Pwned (haveibeenpwned.com), CC BY 4.0."]
+}

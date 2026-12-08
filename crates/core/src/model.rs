@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::recommend::Recommendation;
 use crate::rules::Category;
 
 /// What kind of item an account entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountType {
     /// An account the user signed up for.
@@ -132,6 +133,88 @@ pub struct Account {
     pub evidence: BTreeMap<String, u32>,
     /// Workflow status.
     pub status: String,
+    /// Known breaches of the item's site (Have I Been Pwned, matched by
+    /// domain). Empty when none is known or the item has no domain.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub breaches: Vec<Breach>,
+    /// Recent security news about the item's site (opt-in news check),
+    /// best first. Empty when none was found or the check didn't run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<NewsMention>,
+    /// What AccountSweep suggests and why (see `recommend`). Computed when
+    /// items are read, not stored: it depends on today's date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<Recommendation>,
+}
+
+/// A recent news article about a security incident at a site, from the
+/// opt-in news check. Shown as a "news mention": the tool doesn't verify it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewsMention {
+    /// The name that was searched for (the site, or its platform).
+    pub about: String,
+    /// The headline.
+    pub title: String,
+    /// The article's address.
+    pub url: String,
+    /// The publishing site (registrable domain).
+    pub outlet: String,
+    /// When the news index first saw it (YYYY-MM-DD).
+    pub seen_on: String,
+    /// 0: the site's own domain, 1: a major outlet, 2: other.
+    pub tier: u8,
+}
+
+/// How a breach was matched to an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachMatch {
+    /// The site's registrable domain is the breached site's (Basic).
+    Domain,
+    /// The user's email address is in the breach (Advanced, per-email check).
+    Email,
+}
+
+impl BreachMatch {
+    /// Stable string form, as stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BreachMatch::Domain => "domain",
+            BreachMatch::Email => "email",
+        }
+    }
+
+    /// Parse the stored string form.
+    pub fn parse(s: &str) -> Option<Self> {
+        [BreachMatch::Domain, BreachMatch::Email]
+            .into_iter()
+            .find(|m| m.as_str() == s)
+    }
+}
+
+/// One breach from Have I Been Pwned's public catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Breach {
+    /// HIBP's stable name for the breach.
+    pub name: String,
+    /// Display title.
+    pub title: String,
+    /// Registrable domain of the breached site (after aliases).
+    pub domain: String,
+    /// When the breach happened (YYYY-MM-DD).
+    pub breach_date: String,
+    /// When HIBP added it (YYYY-MM-DD).
+    pub added_date: String,
+    /// Accounts in the breach.
+    pub pwn_count: u64,
+    /// Kinds of data exposed ("Email addresses", "Passwords", ...).
+    pub data_classes: Vec<String>,
+    /// Whether HIBP verified the breach.
+    pub verified: bool,
+    /// How it was matched to the item; `None` for a catalog entry not yet
+    /// matched to anything.
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<BreachMatch>,
 }
 
 /// Lowercase hex of SHA-256, truncated to `len` hex characters.

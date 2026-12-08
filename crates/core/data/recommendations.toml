@@ -1,0 +1,129 @@
+# Recommendations: what AccountSweep suggests for each item, and why.
+#
+# Rules are tried in order and the first rule whose conditions all hold wins,
+# so put the most specific rules first. The last rule must have no
+# conditions: every item gets a recommendation. The user decides; nothing
+# here is ever done without their approval.
+#
+# Fields:
+#   code         stable reason code, [A-Z][A-Z0-9_]*; agents, reports and
+#                tests use it, so never reuse a code for a different meaning
+#   action       keep, logout, revoke or review
+#   advice       optional extra steps: change_password, enable_2fa
+#   say          the reason shown to the user (at most 400 characters).
+#   short        optional: the reason in a few words, for the numbered
+#                review list (at most 60 characters). Same placeholders.
+#                Placeholders:
+#                  {site}         the item's name
+#                  {first_seen}   date of the first email found from it
+#                  {last_seen}    date of the last one
+#                  {label}        app or device name (needs named = true)
+#                  {provider}     Google or Microsoft (needs types limited
+#                                 to third_party_app and sign_in)
+#                  {breach}       the breach's title (needs breach)
+#                  {breach_date}  when it happened (needs breach)
+#                  {data}         what it exposed (needs breach)
+#                  {months}       the idle_months value (needs idle_months)
+#                  {news_about}, {news_title}, {news_outlet}, {news_date}
+#                                 the best news mention: the name searched,
+#                                 headline, outlet and day (need news = true)
+#
+# Conditions (all optional):
+#   types        item types the rule applies to: account, subscription,
+#                newsletter, third_party_app, sign_in
+#   named        true or false: the item names an app or device (alerts)
+#   breach       "email" or "domain": a known breach matched this way.
+#                Basic matches by the site's domain only; "email" needs the
+#                Advanced per-email check
+#   breach_data  a kind of data that breach exposed, as Have I Been Pwned
+#                names it ("Passwords")
+#   breach_when  "after_first_seen" or "before_first_seen": the breach date
+#                compared with the first email found from the site. Unknown
+#                first_seen counts as after (the account may be older)
+#   news         true or false: the opt-in news check found recent security
+#                news naming the site (or, for a publication, its platform)
+#   idle_months  no sign of use in this many months. Unknown counts as idle.
+#                Use is the last email from the site; for a connected app,
+#                the last notice about it or the last email from the site
+#                the user signs in to with it, whichever is later
+
+[[rule]]
+code = "BREACH_EMAIL_PW"
+short = "your email in a breach with passwords, {breach_date}"
+action = "logout"
+advice = ["change_password", "enable_2fa"]
+breach = "email"
+breach_data = "Passwords"
+say = "Your email address is in the {breach} breach ({breach_date}), which exposed {data}. Change that password, and anywhere you reused it, then log out of other sessions."
+
+[[rule]]
+code = "BREACH_DOMAIN_PW"
+short = "breach with passwords, {breach_date}"
+action = "logout"
+advice = ["change_password", "enable_2fa"]
+breach = "domain"
+breach_data = "Passwords"
+breach_when = "after_first_seen"
+say = "The {breach} breach ({breach_date}) exposed {data}, and your first email from {site} is from {first_seen}, before it. Change that password, and anywhere you reused it, then log out of other sessions."
+
+[[rule]]
+code = "NEWS_RECENT"
+short = "in the news, {news_date}"
+action = "review"
+advice = ["change_password"]
+news = true
+say = "Recent news names {news_about}: \"{news_title}\" ({news_outlet}, {news_date}). It may be a security incident not in Have I Been Pwned's list yet. Read it, and if your account is affected, change that password."
+
+[[rule]]
+code = "BREACH_DOMAIN_PW_EARLIER"
+short = "breach with passwords, {breach_date}, maybe before you"
+action = "review"
+advice = ["change_password"]
+breach = "domain"
+breach_data = "Passwords"
+breach_when = "before_first_seen"
+say = "The {breach} breach ({breach_date}) exposed {data}. The first email I found from {site} is from {first_seen}, after it, so your account may be newer. If you had one by then, change that password."
+
+[[rule]]
+code = "BREACH_DOMAIN"
+short = "breach without passwords, {breach_date}"
+action = "keep"
+breach = "domain"
+say = "The {breach} breach ({breach_date}) exposed {data}, but no passwords. Nothing to change; be wary of emails that claim to come from {site}."
+
+[[rule]]
+code = "APP_STALE"
+short = "no sign of use in {months} months"
+action = "revoke"
+types = ["third_party_app"]
+named = true
+idle_months = 12
+say = "{label} can still use part of your {provider} account, and I found no sign you used it in the last {months} months. Revoke its access unless you still use it; you can grant it again later."
+
+[[rule]]
+code = "PROVIDER_ALERTS"
+short = "alerts that name no app"
+action = "review"
+types = ["third_party_app"]
+named = false
+say = "{provider} sent security alerts that don't name the app. Open your {provider} account's list of connected apps and remove any you don't recognise."
+
+[[rule]]
+code = "SIGNIN_ALERT"
+short = "sign-in on {last_seen}"
+action = "review"
+types = ["sign_in"]
+say = "{provider} reported a sign-in ({site}) on {last_seen}. If it wasn't you, sign that device out in your {provider} account and change your password."
+
+[[rule]]
+code = "DORMANT"
+short = "no email since {last_seen}"
+action = "review"
+types = ["account", "subscription"]
+idle_months = 36
+say = "The last email I found from {site} is from {last_seen}, more than {months} months ago. If you no longer use it, consider deleting the account (you finish a deletion yourself)."
+
+[[rule]]
+code = "OK"
+action = "keep"
+say = "Nothing I found calls for a change."

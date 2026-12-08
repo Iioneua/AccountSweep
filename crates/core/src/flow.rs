@@ -4,16 +4,25 @@
 //! looks at what is stored and returns exactly one instruction (`next.v1`).
 //! Answers, ingests and skips are what move the sweep forward.
 //!
-//! M1 covers: consent → sources → Gmail discovery → summary.
+//! So far: consent → sources → Gmail discovery → breach check → review
+//! (numbered list with suggestions) → approval (read-back + yes) → summary.
 
 use serde::Serialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Error, Result};
+use crate::model::Account;
+use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::report;
+use crate::review::{
+    self, APPROVAL_MAX_AGE, MAX_PAGE_ITEMS, Reply, ReviewList, UserAction, read_back, reply_help,
+};
 use crate::rules::{
     Category, ExtraField, MAX_DISCOVERY_QUERY_LEN, Query, is_query_safe_domain, rules,
 };
-use crate::store::{Store, Summary};
+use crate::store::{BreachCounts, Store, StoredChoice, Summary};
 
 /// Answer key for the Basic-mode consent.
 pub const CONSENT_KEY: &str = "consent";
@@ -21,6 +30,24 @@ pub const CONSENT_KEY: &str = "consent";
 pub const SOURCES_KEY: &str = "sources";
 /// Answer key recorded when the user or agent skips Gmail.
 pub const GMAIL_SKIPPED_KEY: &str = "gmail_skipped";
+/// Answer key recorded when the user skips the breach check.
+pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
+/// Answer key for the opt-in news check (yes/no).
+pub const NEWS_KEY: &str = "news";
+/// Answer key recorded when the news check is skipped after a failure.
+pub const NEWS_SKIPPED_KEY: &str = "news_skipped";
+/// Question key of the review list (answered with `accountsweep approve`).
+pub const REVIEW_KEY: &str = "review";
+/// Answer key for the user's yes or no to the read-back.
+pub const APPROVE_CONFIRM_KEY: &str = "approve_confirm";
+
+/// `meta` key: first item (0-based) of the review page to show.
+const REVIEW_OFFSET: &str = "review_offset";
+/// `meta` key: when the user chose to change nothing (RFC 3339).
+const REVIEW_CLOSED_AT: &str = "review_closed_at";
+
+/// Longest `say` text (`next.v1`), in characters.
+pub const MAX_SAY_CHARS: usize = 1500;
 
 /// Value of the `schema` field in every instruction.
 pub const NEXT_SCHEMA: &str = "accountsweep.next.v1";
@@ -41,6 +68,12 @@ pub enum Phase {
     Sources,
     /// Reading sources.
     Discover,
+    /// Checking what was found (breaches).
+    Enrich,
+    /// The numbered list: the user chooses what to do.
+    Review,
+    /// The read-back: the user confirms their choice.
+    Approve,
     /// Final report.
     Report,
 }
@@ -55,6 +88,8 @@ pub enum InputKind {
     MultiChoice,
     /// yes or no.
     YesNo,
+    /// Free text, passed on word for word.
+    Text,
 }
 
 /// One option of a question.
@@ -95,6 +130,13 @@ impl From<&Query> for QueryOut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Step {
+    /// Run one `accountsweep` command, then call `next` again.
+    Run {
+        /// The command (argv).
+        command: Vec<String>,
+        /// What it does, for the user.
+        say: String,
+    },
     /// Ask the user a question prepared by the tool.
     AskUser {
         /// Answer key.
@@ -152,7 +194,10 @@ impl Instruction {
     /// The text to show the user, whatever the step type.
     pub fn say(&self) -> &str {
         match &self.step {
-            Step::AskUser { say, .. } | Step::ConnectorRead { say, .. } | Step::Done { say } => say,
+            Step::Run { say, .. }
+            | Step::AskUser { say, .. }
+            | Step::ConnectorRead { say, .. }
+            | Step::Done { say } => say,
         }
     }
 }
@@ -299,6 +344,11 @@ const SOURCE_CHOICES: [Choice; 1] = [Choice {
 
 /// Compute the next instruction. Read-only.
 pub fn next(store: &Store) -> Result<Instruction> {
+    next_at(store, OffsetDateTime::now_utc())
+}
+
+/// [`next`] as of `now` (recommendations and approvals depend on the time).
+pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
     match store.answer(CONSENT_KEY)?.as_deref() {
         None => {
             return Ok(Instruction::new(
@@ -344,18 +394,530 @@ pub fn next(store: &Store) -> Result<Instruction> {
         }
     }
 
-    Ok(Instruction::new(
-        Phase::Report,
-        Step::Done {
-            say: summary_text(&store.summary()?),
-        },
-    ))
+    if breach_check_due(store)? {
+        return Ok(Instruction::new(
+            Phase::Enrich,
+            Step::Run {
+                command: cmd(&["breaches", "--agent"]),
+                say: BREACHES_SAY.into(),
+            },
+        ));
+    }
+
+    if let Some(step) = news_step(store, now)? {
+        return Ok(step);
+    }
+
+    review_step(store, now)
 }
 
-fn summary_text(s: &Summary) -> String {
-    if s.total == 0 {
-        return "I didn't find any accounts linked to your email from the sources checked. Run `accountsweep list` any time to see stored results.".into();
+const BREACHES_SAY: &str = "Checking the sites found against Have I Been Pwned's public list of breaches. Only the list is downloaded; nothing about you is sent.";
+
+/// Whether items need (re)checking for breaches: there are items, the user
+/// didn't skip the check, and nothing changed since the last check.
+fn breach_check_due(store: &Store) -> Result<bool> {
+    if store.answer(BREACHES_SKIPPED_KEY)?.is_some() {
+        return Ok(false);
     }
+    let Some(changed) = store.items_changed_at()? else {
+        return Ok(false);
+    };
+    let parse = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
+    Ok(match store.breaches_checked_at()? {
+        None => true,
+        // Compared as times: as text, "…:57Z" would sort after "…:57.1Z".
+        Some(checked) => match (parse(&changed), parse(&checked)) {
+            (Some(changed), Some(checked)) => changed > checked,
+            _ => true,
+        },
+    })
+}
+
+/// Where the review stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewState {
+    /// Nothing chosen (or the last choice expired): show the list.
+    Open,
+    /// A selection waits for the user's yes to the read-back.
+    Pending(Vec<StoredChoice>),
+    /// The user approved these.
+    Approved(Vec<StoredChoice>),
+    /// The user chose to change nothing.
+    Closed,
+}
+
+/// Whether a choice made at `at` (RFC 3339) is still valid at `now`.
+fn fresh(at: Option<&str>, now: OffsetDateTime) -> bool {
+    at.and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+        .is_some_and(|t| t <= now && now - t < APPROVAL_MAX_AGE)
+}
+
+/// Where the review stands at `now` (expired choices don't count).
+pub fn review_state(store: &Store, now: OffsetDateTime) -> Result<ReviewState> {
+    let pending: Vec<StoredChoice> = store
+        .choices("pending")?
+        .into_iter()
+        .filter(|c| fresh(Some(&c.selected_at), now))
+        .collect();
+    if !pending.is_empty() {
+        return Ok(ReviewState::Pending(pending));
+    }
+    let approved: Vec<StoredChoice> = store
+        .choices("approved")?
+        .into_iter()
+        .filter(|c| fresh(c.approved_at.as_deref(), now))
+        .collect();
+    if !approved.is_empty() {
+        return Ok(ReviewState::Approved(approved));
+    }
+    if fresh(store.meta_value(REVIEW_CLOSED_AT)?.as_deref(), now) {
+        return Ok(ReviewState::Closed);
+    }
+    Ok(ReviewState::Open)
+}
+
+/// When the user chose to change nothing (RFC 3339), if they did.
+pub fn review_closed_at(store: &Store) -> Result<Option<String>> {
+    store.meta_value(REVIEW_CLOSED_AT)
+}
+
+const REPORT_SAY: &str =
+    "Saving a report of what was found as a web page on this computer. Nothing is sent.";
+
+/// The `report` run, when the user decided (at `decided`) after the last
+/// report was saved.
+fn report_step(store: &Store, decided: Option<&str>) -> Result<Option<Instruction>> {
+    let decided = decided.and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+    let due = match report::last_saved(store)? {
+        None => true,
+        Some((_, saved)) => decided.is_some_and(|d| d > saved),
+    };
+    Ok(due.then(|| {
+        Instruction::new(
+            Phase::Report,
+            Step::Run {
+                command: cmd(&["report", "--agent"]),
+                say: REPORT_SAY.into(),
+            },
+        )
+    }))
+}
+
+/// " Your report is saved on this computer: <path> ..." (or nothing).
+fn saved_text(store: &Store) -> Result<String> {
+    Ok(match report::last_saved(store)? {
+        Some((path, _)) => format!(
+            " Your report is saved on this computer: {path} (open it in your browser; it lists everything found, your plan and next steps)."
+        ),
+        None => String::new(),
+    })
+}
+
+/// After discovery and the breach check: the review list, the read-back to
+/// confirm, or the summary once the user has chosen.
+fn review_step(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
+    let s = store.summary()?;
+    if s.total == 0 {
+        return Ok(Instruction::new(
+            Phase::Report,
+            Step::Done {
+                say: "I didn't find any accounts linked to your email from the sources checked. Run `accountsweep list` any time to see stored results.".into(),
+            },
+        ));
+    }
+    let list = ReviewList::new(store.accounts()?, now.date());
+    match review_state(store, now)? {
+        ReviewState::Open => {
+            let offset = review_offset(store, &list)?;
+            Ok(review_page(store, &list, offset)?.0)
+        }
+        ReviewState::Pending(choices) => {
+            let steps = resolve(&list, &choices);
+            Ok(Instruction::new(
+                Phase::Approve,
+                Step::AskUser {
+                    key: APPROVE_CONFIRM_KEY,
+                    say: read_back(&steps, MAX_SAY_CHARS),
+                    input: InputKind::YesNo,
+                    options: Vec::new(),
+                    answer_with: cmd(&["answer", APPROVE_CONFIRM_KEY]),
+                },
+            ))
+        }
+        ReviewState::Approved(choices) => {
+            let decided = choices
+                .iter()
+                .filter_map(|c| c.approved_at.as_deref())
+                .max_by_key(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+            if let Some(step) = report_step(store, decided)? {
+                return Ok(step);
+            }
+            Ok(Instruction::new(
+                Phase::Report,
+                Step::Done {
+                    say: format!(
+                        "{} {}{}",
+                        findings_text(store, &s)?,
+                        approved_text(&resolve(&list, &choices)),
+                        saved_text(store)?
+                    ),
+                },
+            ))
+        }
+        ReviewState::Closed => {
+            if let Some(step) = report_step(store, review_closed_at(store)?.as_deref())? {
+                return Ok(step);
+            }
+            Ok(Instruction::new(
+                Phase::Report,
+                Step::Done {
+                    say: format!(
+                        "{} You chose not to change anything. To review the list again, run `accountsweep approve --reset`.{}",
+                        findings_text(store, &s)?,
+                        saved_text(store)?
+                    ),
+                },
+            ))
+        }
+    }
+}
+
+/// Stored choices with their items, in the order chosen; choices whose item
+/// or action can't be read are dropped.
+fn resolve<'a>(list: &'a ReviewList, choices: &[StoredChoice]) -> Vec<(&'a Account, UserAction)> {
+    choices
+        .iter()
+        .filter_map(|c| {
+            let item = list.items.iter().find(|a| a.id == c.account_id)?;
+            Some((item, UserAction::parse(&c.action)?))
+        })
+        .collect()
+}
+
+/// "You approved: log out of 1, revoke 2, delete 1. ..."
+fn approved_text(steps: &[(&Account, UserAction)]) -> String {
+    let count = |action: UserAction| steps.iter().filter(|(_, a)| *a == action).count();
+    let parts: Vec<String> = [
+        (UserAction::Logout, "log out of"),
+        (UserAction::Revoke, "revoke"),
+        (UserAction::Delete, "delete"),
+    ]
+    .into_iter()
+    .filter_map(|(action, verb)| match count(action) {
+        0 => None,
+        n => Some(format!("{verb} {n}")),
+    })
+    .collect();
+    format!(
+        "You approved: {}. Acting on approvals comes in a later version of AccountSweep; until then you can do them yourself (`accountsweep explain <id>` says why). Approvals are kept for 24 hours; `accountsweep approve --reset` starts the review again.",
+        parts.join(", ")
+    )
+}
+
+/// The page the review shows now: the stored offset, or the first page if
+/// the list got shorter.
+fn review_offset(store: &Store, list: &ReviewList) -> Result<usize> {
+    let offset = store
+        .meta_value(REVIEW_OFFSET)?
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok(if offset < list.items.len() { offset } else { 0 })
+}
+
+/// One page of the review from `offset`: as many items (up to
+/// [`MAX_PAGE_ITEMS`]) as fit in one `say` and one agent output. Returns the
+/// instruction and how many items it shows.
+fn review_page(store: &Store, list: &ReviewList, offset: usize) -> Result<(Instruction, usize)> {
+    let total = list.items.len();
+    let header = if offset == 0 {
+        format!(
+            "{} {}{}",
+            found_text(&store.summary()?),
+            short_breach_text(store)?,
+            news_text(store)?
+        )
+    } else {
+        String::new()
+    };
+    let build = |count: usize| {
+        let lines: Vec<String> = (offset + 1..=offset + count)
+            .filter_map(|n| list.item(n).map(|a| review::line(n, a)))
+            .collect();
+        let range = format!("({}-{} of {total})", offset + 1, offset + count);
+        let intro = if offset == 0 {
+            format!("{header} My suggestions, most urgent first {range}:")
+        } else {
+            format!("More of my suggestions {range}:")
+        };
+        let say = format!(
+            "{intro}\n{}\n{}",
+            lines.join("\n"),
+            reply_help(total > count)
+        );
+        let mut answer_with = cmd(&["approve", "--list"]);
+        answer_with.push(list.token.clone());
+        answer_with.push("--chat".into());
+        Instruction::new(
+            Phase::Review,
+            Step::AskUser {
+                key: REVIEW_KEY,
+                say,
+                input: InputKind::Text,
+                options: Vec::new(),
+                answer_with,
+            },
+        )
+    };
+    let mut count = MAX_PAGE_ITEMS.min(total - offset);
+    loop {
+        let instruction = build(count);
+        let fits = instruction.say().chars().count() <= MAX_SAY_CHARS
+            && line_len(&instruction) < AGENT_OUTPUT_LIMIT;
+        if fits || count <= 1 {
+            return Ok((instruction, count));
+        }
+        count -= 1;
+    }
+}
+
+/// What the breach check found, in one short sentence for the review.
+fn short_breach_text(store: &Store) -> Result<String> {
+    if store.answer(BREACHES_SKIPPED_KEY)?.is_some() {
+        return Ok("The breach check was skipped.".into());
+    }
+    let c = store.breach_counts()?;
+    let checked = match c.breached {
+        0 => format!(
+            "None of the {} sites checked is in Have I Been Pwned's list of known breaches.",
+            c.checked
+        ),
+        n => format!(
+            "{n} of the {} sites checked had a known breach (Have I Been Pwned).",
+            c.checked
+        ),
+    };
+    Ok(match c.not_checked {
+        0 => checked,
+        1 => format!("{checked} 1 item couldn't be checked (site unknown)."),
+        n => format!("{checked} {n} items couldn't be checked (sites unknown)."),
+    })
+}
+
+/// What was found and what the breach check said, for the final summary.
+fn findings_text(store: &Store, s: &Summary) -> Result<String> {
+    let breaches = if store.answer(BREACHES_SKIPPED_KEY)?.is_some() {
+        "The breach check was skipped.".to_string()
+    } else {
+        breach_text(&store.breach_counts()?)
+    };
+    let news = news_text(store)?;
+    Ok(format!("{} {breaches}{news}", found_text(s)))
+}
+
+/// " Recent news names 1 of the 9 sites searched." when the user opted in;
+/// empty otherwise. Sites that couldn't be searched are said to be.
+fn news_text(store: &Store) -> Result<String> {
+    if store.answer(NEWS_KEY)?.as_deref() != Some("yes") {
+        return Ok(String::new());
+    }
+    if store.answer(NEWS_SKIPPED_KEY)?.is_some() {
+        return Ok(" The news check was skipped.".into());
+    }
+    let c = news::counts(store)?;
+    let mut text = match c.with_news {
+        0 => format!(
+            " No recent security news (last 3 months) names any of the {} sites searched.",
+            c.searched
+        ),
+        n => format!(
+            " Recent security news names {n} of the {} sites searched (see the list).",
+            c.searched
+        ),
+    };
+    if c.not_checked > 0 {
+        text.push_str(&format!(" {} couldn't be searched.", c.not_checked));
+    }
+    Ok(text)
+}
+
+/// The opt-in news check: the question (once there are sites to search),
+/// then a run of `accountsweep news` while sites are left. `None` when
+/// there's nothing to do.
+fn news_step(store: &Store, now: OffsetDateTime) -> Result<Option<Instruction>> {
+    if store.answer(NEWS_SKIPPED_KEY)?.is_some() {
+        return Ok(None);
+    }
+    match store.answer(NEWS_KEY)?.as_deref() {
+        None => {
+            let n = news::sites(store)?.len();
+            if n == 0 {
+                return Ok(None);
+            }
+            let sites = if n == 1 { "site" } else { "sites" };
+            Ok(Some(Instruction::new(
+                Phase::Enrich,
+                Step::AskUser {
+                    key: NEWS_KEY,
+                    say: format!(
+                        "I can also look for recent news (the last 3 months) about security incidents at the {n} {sites} I found, which can catch breaches not yet in Have I Been Pwned's list. This sends the names of those {sites} (nothing else about you) from this computer to GDELT, a public news index. It takes about {}. Should I?",
+                        duration_text(n)
+                    ),
+                    input: InputKind::YesNo,
+                    options: Vec::new(),
+                    answer_with: cmd(&["answer", NEWS_KEY]),
+                },
+            )))
+        }
+        Some("yes") => {
+            let left = news::pending_sites(store, now)?.len();
+            if left == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Instruction::new(
+                Phase::Enrich,
+                Step::Run {
+                    command: cmd(&["news", "--agent"]),
+                    say: format!(
+                        "Searching recent news about the sites found ({left} left, about {}). Only their names are sent, to GDELT.",
+                        duration_text(left)
+                    ),
+                },
+            )))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// "45 seconds", "2 minutes": about 5 seconds per site.
+fn duration_text(sites: usize) -> String {
+    let seconds = sites * 5;
+    if seconds < 90 {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds.div_ceil(60))
+    }
+}
+
+/// What `accountsweep approve --chat` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ChatOutcome {
+    /// The next page will be shown.
+    Page {
+        /// First item number of that page.
+        from: usize,
+    },
+    /// The user chose to change nothing.
+    Nothing,
+    /// A selection waits for the user's yes.
+    Selected {
+        /// How many items.
+        items: usize,
+        /// The read-back to confirm (for people; `next` asks it).
+        #[serde(skip)]
+        read_back: String,
+    },
+}
+
+/// Read the user's reply to the review list (`accountsweep approve --chat`).
+/// `token` must name the list the user saw.
+pub fn approve_chat(
+    store: &Store,
+    token: &str,
+    reply: &str,
+    now: OffsetDateTime,
+) -> Result<ChatOutcome> {
+    if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
+        return Err(Error::coded(
+            ErrorCode::ConsentRequired,
+            "ask for consent first (run `accountsweep next --agent`)",
+        ));
+    }
+    let list = ReviewList::new(store.accounts()?, now.date());
+    if list.items.is_empty() || token != list.token {
+        return Err(Error::coded(
+            ErrorCode::ListChanged,
+            "the list changed since it was shown, so its numbers may point at other items. Run `accountsweep next --agent` and show the user the new list.",
+        ));
+    }
+    let ts = timestamp(now);
+    match review::parse_reply(reply, &list)? {
+        Reply::More => {
+            let offset = review_offset(store, &list)?;
+            let (_, shown) = review_page(store, &list, offset)?;
+            let from = if offset + shown < list.items.len() {
+                offset + shown
+            } else {
+                0
+            };
+            store.set_meta_value(REVIEW_OFFSET, Some(&from.to_string()))?;
+            Ok(ChatOutcome::Page { from: from + 1 })
+        }
+        Reply::Nothing => {
+            store.clear_approvals(false)?;
+            store.set_meta_value(REVIEW_OFFSET, None)?;
+            store.set_meta_value(REVIEW_CLOSED_AT, Some(&ts))?;
+            Ok(ChatOutcome::Nothing)
+        }
+        Reply::Select(chosen) => {
+            let steps: Vec<(&Account, UserAction)> = chosen
+                .iter()
+                .filter_map(|(n, action)| Some((list.item(*n)?, *action)))
+                .collect();
+            let rows: Vec<(String, &str)> = steps
+                .iter()
+                .map(|(a, action)| (a.id.clone(), action.as_str()))
+                .collect();
+            store.set_pending_selection(&rows, &ts)?;
+            Ok(ChatOutcome::Selected {
+                items: steps.len(),
+                read_back: read_back(&steps, MAX_SAY_CHARS),
+            })
+        }
+    }
+}
+
+/// Forget every choice and show the review again (`approve --reset`).
+pub fn reset_review(store: &Store) -> Result<()> {
+    store.clear_approvals(false)?;
+    store.set_meta_value(REVIEW_OFFSET, None)?;
+    store.set_meta_value(REVIEW_CLOSED_AT, None)
+}
+
+fn timestamp(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+/// What the breach check found. "No known breach" only means none is
+/// public in the catalog, so the text never calls anything safe.
+fn breach_text(c: &BreachCounts) -> String {
+    let checked = match c.breached {
+        0 => format!(
+            "None of the {} sites checked is in Have I Been Pwned's list of known breaches (that only means no breach of them is public).",
+            c.checked
+        ),
+        1 => format!(
+            "1 of the {} sites checked had a known breach (Have I Been Pwned); run `accountsweep list` to see which.",
+            c.checked
+        ),
+        n => format!(
+            "{n} of the {} sites checked had a known breach (Have I Been Pwned); run `accountsweep list` to see which.",
+            c.checked
+        ),
+    };
+    match c.not_checked {
+        0 => checked,
+        1 => format!(
+            "{checked} 1 item couldn't be checked (its mail came through a bulk-email service, so its site is unknown)."
+        ),
+        n => format!(
+            "{checked} {n} items couldn't be checked (their mail came through a bulk-email service, so their sites are unknown)."
+        ),
+    }
+}
+
+fn found_text(s: &Summary) -> String {
     let count = |k: &str| s.by_type.get(k).copied().unwrap_or(0);
     let mut parts = Vec::new();
     for (key, singular, plural) in [
@@ -375,7 +937,7 @@ fn summary_text(s: &Summary) -> String {
         }
     }
     format!(
-        "Found {} item{} linked to your email: {}. Breach checks and recommendations aren't available yet in this version. To see the full list yourself, run `accountsweep list` in a terminal.",
+        "Found {} item{} linked to your email: {}.",
         s.total,
         if s.total == 1 { "" } else { "s" },
         parts.join(", ")
@@ -387,6 +949,17 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
     let value = value.trim().to_ascii_lowercase();
     match key {
         CONSENT_KEY => {
+            if value != "yes" && value != "no" {
+                return Err(invalid(key, "yes or no"));
+            }
+        }
+        NEWS_KEY => {
+            if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
+                return Err(Error::coded(
+                    ErrorCode::ConsentRequired,
+                    "ask for consent first (run `accountsweep next --agent`)",
+                ));
+            }
             if value != "yes" && value != "no" {
                 return Err(invalid(key, "yes or no"));
             }
@@ -408,6 +981,13 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
                 return Err(invalid(key, &allowed.join(", ")));
             }
         }
+        APPROVE_CONFIRM_KEY => return confirm(store, &value, OffsetDateTime::now_utc()),
+        REVIEW_KEY => {
+            return Err(Error::coded(
+                ErrorCode::InvalidAnswer,
+                "the review is answered with `accountsweep approve --list <token> --chat \"<reply>\"` (the command `next` gives)",
+            ));
+        }
         other => {
             return Err(Error::coded(
                 ErrorCode::InvalidAnswer,
@@ -418,6 +998,25 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
     store.set_answer(key, &value)
 }
 
+/// The user's yes or no to the read-back of their selection.
+pub fn confirm(store: &Store, value: &str, now: OffsetDateTime) -> Result<()> {
+    if !matches!(review_state(store, now)?, ReviewState::Pending(_)) {
+        return Err(Error::coded(
+            ErrorCode::InvalidAnswer,
+            "there's no selection waiting for a yes; run `accountsweep next --agent`",
+        ));
+    }
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" => {
+            store.approve_pending(&timestamp(now))?;
+            store.set_meta_value(REVIEW_OFFSET, None)?;
+            store.set_meta_value(REVIEW_CLOSED_AT, None)
+        }
+        "no" => store.clear_approvals(true),
+        _ => Err(invalid(APPROVE_CONFIRM_KEY, "yes or no")),
+    }
+}
+
 fn invalid(key: &str, expected: &str) -> Error {
     Error::coded(
         ErrorCode::InvalidAnswer,
@@ -425,13 +1024,16 @@ fn invalid(key: &str, expected: &str) -> Error {
     )
 }
 
-/// Skip a source (e.g. the agent has no Gmail connector).
+/// Skip a step: Gmail (the agent has no connector) or the breach check
+/// (the catalog can't be downloaded).
 pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
         "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes"),
+        "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes"),
+        "news" => store.set_answer(NEWS_SKIPPED_KEY, "yes"),
         other => Err(Error::coded(
             ErrorCode::InvalidAnswer,
-            format!("unknown source '{other}'. Supported: gmail"),
+            format!("unknown step '{other}'. Supported: gmail, breaches, news"),
         )),
     }
 }

@@ -1,18 +1,27 @@
 //! Workflow + ingest tests against a real (temporary) database, using the fake
 //! Gmail sweep in `fixtures/sweep/gmail/`.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use accountsweep_core::flow::{self, Phase, Step};
+use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
+use accountsweep_core::model::BreachMatch;
+use accountsweep_core::net::Fetch;
+use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use accountsweep_core::recommend;
+use accountsweep_core::report;
+use accountsweep_core::review::UserAction;
 use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
 use serde_json::Value;
+use time::{Duration, OffsetDateTime};
 
 /// A temporary data folder, removed on drop.
 struct TempHome(PathBuf);
@@ -100,10 +109,828 @@ fn full_basic_sweep_follows_the_state_machine() {
     let tail: Vec<&Vec<String>> = handed_out.iter().rev().take(discovery.len()).collect();
     assert!(tail.iter().all(|batch| batch.len() == 1), "{handed_out:?}");
 
+    // Then the breach check, run by the agent as a command.
     let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    let Step::Run { command, .. } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "breaches", "--agent"]);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+
+    // Then the opt-in news question, which says what leaves the computer.
+    let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    assert!(matches!(i.step, Step::AskUser { key: "news", .. }), "{i:?}");
+    let say = i.say();
+    assert!(say.contains("the 9 sites I found"), "{say}");
+    assert!(
+        say.contains("GDELT") && say.contains("nothing else about you"),
+        "{say}"
+    );
+    flow::answer(&store, "news", "no").expect("news");
+
+    // Then the review: what was found, and the numbered list.
+    let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Review);
+    assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
+    let say = i.say();
+    assert!(say.contains("Found 18 items"), "summary: {say}");
+    assert!(
+        say.contains("2 of the 9 sites checked had a known breach"),
+        "{say}"
+    );
+    assert!(say.contains("2 items couldn't be checked"), "{say}");
+    assert!(!say.to_lowercase().contains("safe"), "{say}");
+}
+
+/// The recorded HIBP catalog in `fixtures/hibp/`.
+fn catalog_file() -> Vec<u8> {
+    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hibp/breaches.json"))
+        .expect("catalog fixture exists")
+}
+
+/// A stand-in for the network: answers every GET with recorded data (or an
+/// error) and counts the calls.
+struct Recorded {
+    body: Option<Vec<u8>>,
+    calls: Cell<u32>,
+}
+
+impl Recorded {
+    fn catalog() -> Self {
+        Recorded {
+            body: Some(catalog_file()),
+            calls: Cell::new(0),
+        }
+    }
+    fn offline() -> Self {
+        Recorded {
+            body: None,
+            calls: Cell::new(0),
+        }
+    }
+}
+
+impl Fetch for Recorded {
+    fn get(&self, url: &str) -> accountsweep_core::Result<Vec<u8>> {
+        self.calls.set(self.calls.get() + 1);
+        assert_eq!(url, hibp::CATALOG_URL);
+        self.body.clone().ok_or_else(|| {
+            accountsweep_core::Error::coded(
+                ErrorCode::Network,
+                "could not reach haveibeenpwned.com",
+            )
+        })
+    }
+}
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// A consented store holding the whole fixture sweep.
+fn swept(name: &str) -> (TempHome, Store) {
+    let (home, store) = consented(name);
+    run_gmail_searches(&store);
+    (home, store)
+}
+
+#[test]
+fn breach_check_matches_sites_by_domain() {
+    let (_home, store) = swept("breach-match");
+    let report = hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(report.downloaded);
+    assert_eq!(
+        (
+            report.counts.checked,
+            report.counts.not_checked,
+            report.counts.breached
+        ),
+        (9, 2, 2)
+    );
+
+    let accounts = store.accounts().expect("accounts");
+    let breached: Vec<(&str, Vec<&str>)> = accounts
+        .iter()
+        .filter(|a| !a.breaches.is_empty())
+        .map(|a| {
+            (
+                a.domain.as_deref().unwrap_or("-"),
+                a.breaches.iter().map(|b| b.name.as_str()).collect(),
+            )
+        })
+        .collect();
+    // Spam lists, fabricated breaches and entries without a site never
+    // match; neither do sites the user never used.
+    assert_eq!(
+        breached,
+        [
+            ("shop.example", vec!["ExampleShop"]),
+            ("stream.example", vec!["ExampleStream2019"])
+        ]
+    );
+    let shop = &accounts
+        .iter()
+        .find(|a| a.domain.as_deref() == Some("shop.example"))
+        .expect("shop")
+        .breaches[0];
+    assert_eq!(shop.breach_date, "2025-01-15");
+    assert!(shop.data_classes.contains(&"Passwords".to_string()));
+    // Connected apps and sign-in alerts are grants at Google or Microsoft,
+    // not site accounts: never matched, even by the provider's domain.
+    assert!(
+        accounts
+            .iter()
+            .filter(|a| a.provider.is_some())
+            .all(|a| a.breaches.is_empty())
+    );
+}
+
+#[test]
+fn every_fixture_item_gets_a_recommendation() {
+    let (_home, store) = swept("recommend");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+
+    let mut got: Vec<(String, &str)> = accounts
+        .iter()
+        .map(|a| {
+            let r = a.recommendation.as_ref().expect("every item gets one");
+            (format!("{} ({})", a.site, a.kind.as_str()), r.code.as_str())
+        })
+        .collect();
+    got.sort();
+    let want = [
+        ("Example Bank (account)", "OK"),
+        // Last email 2023-11-02: more than 36 months before the date used.
+        ("Example Cloud (account)", "DORMANT"),
+        ("Example Deals (newsletter)", "OK"),
+        ("Example Game (account)", "DORMANT"),
+        ("Example Letters (newsletter)", "OK"),
+        ("Example Magazine (newsletter)", "OK"),
+        ("Example News (newsletter)", "OK"),
+        // The site was last active 2024-08-14, so the app it signs in with
+        // counts as used then: still more than 12 months ago.
+        ("Example Notes (account)", "OK"),
+        ("Example Notes (third_party_app)", "APP_STALE"),
+        ("Example Planner (third_party_app)", "APP_STALE"),
+        // Breached 2025-01-15 with passwords; first email 2021-03-02.
+        ("Example Shop (account)", "BREACH_DOMAIN_PW"),
+        // Breached 2019 without passwords.
+        ("Example Stream (subscription)", "BREACH_DOMAIN"),
+        ("Example Weekly (newsletter)", "OK"),
+        ("Exampledigest (newsletter)", "OK"),
+        ("Forum (account)", "DORMANT"),
+        (
+            "Google connected apps (review) (third_party_app)",
+            "PROVIDER_ALERTS",
+        ),
+        ("Google sign-in: Windows (sign_in)", "SIGNIN_ALERT"),
+        (
+            "Microsoft connected apps (review) (third_party_app)",
+            "PROVIDER_ALERTS",
+        ),
+    ];
+    let got: Vec<(&str, &str)> = got.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+    assert_eq!(got, want);
+
+    // Every reason is filled in: no placeholder left, no empty value.
+    for a in &accounts {
+        let say = &a.recommendation.as_ref().expect("one").say;
+        assert!(!say.contains(['{', '}']), "{say}");
+        assert!(!say.contains("()") && !say.contains("  "), "{say}");
+    }
+}
+
+/// Noon on the day the fixture expectations were written, plus `hours`.
+fn at(hours: i64) -> OffsetDateTime {
+    time::macros::datetime!(2026-12-08 12:00 UTC) + Duration::hours(hours)
+}
+
+/// The fixture sweep, breach-checked, waiting at the review.
+fn reviewing(name: &str) -> (TempHome, Store) {
+    let (home, store) = swept(name);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    flow::answer(&store, "news", "no").expect("news");
+    (home, store)
+}
+
+/// The review instruction's text and the list token from its `answer_with`.
+fn review_page(store: &Store, now: OffsetDateTime) -> (String, String) {
+    let i = flow::next_at(store, now).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Review, "{i:?}");
+    let Step::AskUser {
+        key: "review",
+        input: flow::InputKind::Text,
+        answer_with,
+        say,
+        ..
+    } = &i.step
+    else {
+        panic!("expected the review: {i:?}")
+    };
+    assert_eq!(answer_with[..3], ["accountsweep", "approve", "--list"]);
+    assert_eq!(answer_with.len(), 5);
+    assert_eq!(answer_with[4], "--chat");
+    let line = serde_json::to_string(&i).expect("serializes");
+    assert!(line.len() < AGENT_OUTPUT_LIMIT, "{} bytes", line.len());
+    assert!(say.chars().count() <= flow::MAX_SAY_CHARS);
+    (say.clone(), answer_with[3].clone())
+}
+
+#[test]
+fn review_lists_items_most_urgent_first_and_pages_through_them() {
+    let (_home, store) = reviewing("review-pages");
+    let (say, token) = review_page(&store, at(0));
+    assert!(say.starts_with("Found 18 items"), "{say}");
+    assert!(
+        say.contains("2 of the 9 sites checked had a known breach"),
+        "{say}"
+    );
+    let lines: Vec<&str> = say.lines().collect();
+    assert_eq!(
+        lines[1..5],
+        [
+            "1. Example Shop — log out, breach with passwords, 2025-01-15",
+            "2. Example Notes (app) — revoke, no sign of use in 12 months",
+            "3. Example Planner (app) — revoke, no sign of use in 12 months",
+            "4. Example Game — review, no email since 2020-01-11",
+        ],
+        "{say}"
+    );
+    assert!(say.contains("\"suggested\""), "{say}");
+
+    // Follow "more" until the list wraps round to item 1.
+    let mut seen: Vec<String> = Vec::new();
+    let mut say = say;
+    for _ in 0..5 {
+        seen.extend(
+            say.lines()
+                .filter(|l| {
+                    l.split_once(". ")
+                        .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+                })
+                .map(String::from),
+        );
+        if !say.contains("\"more\"") {
+            break;
+        }
+        let outcome = flow::approve_chat(&store, &token, "more", at(0)).expect("more");
+        if outcome == (flow::ChatOutcome::Page { from: 1 }) {
+            break;
+        }
+        say = review_page(&store, at(0)).0;
+        assert!(say.starts_with("More of my suggestions ("), "{say}");
+    }
+    let numbers: Vec<u32> = seen
+        .iter()
+        .map(|l| {
+            l.split_once(". ")
+                .expect("numbered")
+                .0
+                .parse()
+                .expect("number")
+        })
+        .collect();
+    assert_eq!(numbers, (1..=18).collect::<Vec<u32>>(), "{seen:?}");
+    assert!(
+        seen.contains(&"18. Exampledigest (newsletter) — keep".to_string()),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
+    let (home, store) = reviewing("review-approve");
+    let (_, token) = review_page(&store, at(0));
+
+    let outcome =
+        flow::approve_chat(&store, &token, "1 logout, 3 revoke, 5 delete", at(0)).expect("reads");
+    assert!(
+        matches!(outcome, flow::ChatOutcome::Selected { items: 3, .. }),
+        "{outcome:?}"
+    );
+
+    // The read-back, asked as a yes/no question.
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Approve);
+    assert!(matches!(
+        i.step,
+        Step::AskUser {
+            key: "approve_confirm",
+            input: flow::InputKind::YesNo,
+            ..
+        }
+    ));
+    assert!(
+        i.say().starts_with("Your plan: 1) log out of Example Shop everywhere and change its password; 2) revoke Example Planner's access to your Google account; 3) delete your Forum account (you finish this step yourself)."),
+        "{}",
+        i.say()
+    );
+
+    // No: nothing is approved, and the list comes back.
+    flow::confirm(&store, "no", at(0)).expect("no");
+    review_page(&store, at(0));
+    assert!(store.choices("approved").expect("read").is_empty());
+
+    // Yes: approved, and the sweep ends with what was approved.
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    let actions: Vec<&str> = approved.iter().map(|c| c.action.as_str()).collect();
+    assert_eq!(actions, ["logout", "revoke", "revoke"]);
+    // Then the report is saved, and the sweep ends with what was approved
+    // and where the report is.
+    let i = flow::next_at(&store, at(2)).expect("next");
+    assert_valid_instruction(&i);
     assert_eq!(i.phase, Phase::Report);
+    let Step::Run { command, .. } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "report", "--agent"]);
+    let path = save_report(&home, &store, at(2));
+    let i = flow::next_at(&store, at(2)).expect("next");
+    assert_valid_instruction(&i);
     assert!(matches!(i.step, Step::Done { .. }));
-    assert!(i.say().contains("Found 18 items"), "summary: {}", i.say());
+    assert!(
+        i.say().contains("You approved: log out of 1, revoke 2."),
+        "{}",
+        i.say()
+    );
+    assert!(
+        i.say().contains(&format!(
+            "Your report is saved on this computer: {}",
+            path.display()
+        )),
+        "{}",
+        i.say()
+    );
+
+    // Nothing left to confirm.
+    let err = flow::confirm(&store, "yes", at(2)).expect_err("nothing pending");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+
+    // Approvals expire after 24 hours: the review comes back.
+    review_page(&store, at(26));
+}
+
+#[test]
+fn none_closes_the_review_and_reset_opens_it_again() {
+    let (home, store) = reviewing("review-none");
+    let (_, token) = review_page(&store, at(0));
+    assert_eq!(
+        flow::approve_chat(&store, &token, "none", at(0)).expect("reads"),
+        flow::ChatOutcome::Nothing
+    );
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(matches!(i.step, Step::Run { .. }), "{i:?}");
+    save_report(&home, &store, at(0));
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(matches!(i.step, Step::Done { .. }));
+    assert!(
+        i.say().contains("You chose not to change anything."),
+        "{}",
+        i.say()
+    );
+
+    flow::reset_review(&store).expect("reset");
+    review_page(&store, at(0));
+}
+
+#[test]
+fn replies_are_read_only_against_the_list_the_user_saw() {
+    let (_home, store) = reviewing("review-token");
+    let (_, token) = review_page(&store, at(0));
+
+    let err = flow::approve_chat(&store, "000000000000", "1 logout", at(0)).expect_err("stale");
+    assert_eq!(err.code(), ErrorCode::ListChanged);
+
+    // Years later the suggestions differ, so the numbering may too.
+    let err = flow::approve_chat(&store, &token, "1 logout", at(24 * 365 * 3)).expect_err("stale");
+    assert_eq!(err.code(), ErrorCode::ListChanged);
+
+    // Unclear replies are refused, and nothing is stored.
+    let err = flow::approve_chat(&store, &token, "1 unsubscribe", at(0)).expect_err("unclear");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+    assert!(store.choices("pending").expect("read").is_empty());
+
+    // The review isn't answered through `answer`.
+    let err = flow::answer(&store, "review", "1 logout").expect_err("wrong command");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+}
+
+#[test]
+fn publications_on_a_breached_platform_count_as_one_site() {
+    let (_home, store) = swept("breach-platform");
+    // A breach of the newsletter platform the fixture publications use.
+    let catalog = r#"[{"Name":"PlatformBreach","Title":"Platform","Domain":"substack.com","BreachDate":"2025-10-23","AddedDate":"2025-11-01T00:00:00Z","PwnCount":10,"DataClasses":["Email addresses"],"IsVerified":true}]"#;
+    let net = Recorded {
+        body: Some(catalog.as_bytes().to_vec()),
+        calls: Cell::new(0),
+    };
+    let report = hibp::check(&store, &net, now()).expect("check");
+    assert_eq!(report.counts.breached, 1, "one site, however many items");
+
+    // Each publication still shows it: subscribing made an account there.
+    let marked: Vec<String> = store
+        .accounts()
+        .expect("accounts")
+        .into_iter()
+        .filter(|a| !a.breaches.is_empty())
+        .map(|a| a.site)
+        .collect();
+    assert_eq!(marked.len(), 3, "{marked:?}");
+    assert!(marked.iter().any(|s| s == "Example Weekly"), "{marked:?}");
+}
+
+#[test]
+fn the_catalog_is_downloaded_at_most_once_a_day() {
+    let (_home, store) = swept("breach-cache");
+    let net = Recorded::catalog();
+    let t0 = now();
+    assert!(hibp::check(&store, &net, t0).expect("first").downloaded);
+    let again = hibp::check(&store, &net, t0 + Duration::hours(23)).expect("second");
+    assert!(!again.downloaded);
+    assert_eq!(
+        again.counts.breached, 2,
+        "matches come from the cached copy"
+    );
+    assert_eq!(net.calls.get(), 1);
+    assert!(
+        hibp::check(&store, &net, t0 + Duration::hours(25))
+            .expect("third")
+            .downloaded
+    );
+    assert_eq!(net.calls.get(), 2);
+}
+
+#[test]
+fn an_older_catalog_is_used_when_a_download_fails() {
+    let (_home, store) = swept("breach-stale");
+    let t0 = now();
+    hibp::check(&store, &Recorded::catalog(), t0).expect("first");
+    let report =
+        hibp::check(&store, &Recorded::offline(), t0 + Duration::days(3)).expect("stale copy");
+    assert!(!report.downloaded);
+    assert_eq!(report.counts.breached, 2);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("used the copy from"));
+}
+
+#[test]
+fn without_any_catalog_a_failed_download_can_be_skipped() {
+    let (_home, store) = swept("breach-offline");
+    let err = hibp::check(&store, &Recorded::offline(), now()).expect_err("no catalog");
+    assert_eq!(err.code(), ErrorCode::Network);
+    assert!(
+        err.to_string().contains("accountsweep skip breaches"),
+        "{err}"
+    );
+
+    // Still due, until the user skips it.
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    flow::skip(&store, "breaches").expect("skip");
+    flow::answer(&store, "news", "no").expect("news");
+    let i = flow::next(&store).expect("next");
+    assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
+    assert!(
+        i.say().contains("The breach check was skipped."),
+        "{}",
+        i.say()
+    );
+}
+
+#[test]
+fn new_items_after_a_check_are_checked_again() {
+    let (_home, store) = swept("breach-recheck");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::AskUser { key: "news", .. }
+    ));
+
+    // The check has to be strictly older than the new item to be redone.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let page = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{"message_id":"18f0000000000001","from":"Example Unrelated <hi@unrelated.example>"}]}"#;
+    ingest::ingest(&store, Kind::GmailHeaders, page).expect("ingest");
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    let report = hibp::check(&store, &Recorded::catalog(), now()).expect("recheck");
+    assert_eq!(report.counts.breached, 3);
+}
+
+/// A clock for the news pacing: starts at [`at(0)`], and `sleep` only moves
+/// it forward (and records how long each wait was).
+struct FakeClock {
+    now: Cell<OffsetDateTime>,
+    slept: std::cell::RefCell<Vec<Duration>>,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        FakeClock {
+            now: Cell::new(at(0)),
+            slept: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+    fn advance(&self, d: Duration) {
+        self.now.set(self.now.get() + d);
+    }
+}
+
+impl news::Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        self.now.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.slept.borrow_mut().push(d);
+        self.advance(d);
+    }
+}
+
+/// A stand-in for GDELT: the recorded answer in `fixtures/gdelt/` for
+/// Example Bank, no articles for every other site; each request takes a
+/// second. `None` answers fail, as if offline.
+struct Gdelt<'a> {
+    clock: &'a FakeClock,
+    online: bool,
+    urls: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> Gdelt<'a> {
+    fn new(clock: &'a FakeClock, online: bool) -> Self {
+        Gdelt {
+            clock,
+            online,
+            urls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Fetch for Gdelt<'_> {
+    fn get(&self, url: &str) -> accountsweep_core::Result<Vec<u8>> {
+        assert!(url.starts_with(news::API_URL), "{url}");
+        self.urls.borrow_mut().push(url.to_string());
+        self.clock.advance(Duration::seconds(1));
+        if !self.online {
+            return Err(accountsweep_core::Error::coded(
+                ErrorCode::Network,
+                "could not reach api.gdeltproject.org",
+            ));
+        }
+        if url.contains("%22Example%20Bank%22") {
+            Ok(fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/gdelt/artlist-bank.json"),
+            )
+            .expect("GDELT fixture exists"))
+        } else {
+            Ok(br#"{"articles":[]}"#.to_vec())
+        }
+    }
+}
+
+/// The fixture sweep, breach-checked, with the news check agreed to.
+fn news_agreed(name: &str) -> (TempHome, Store) {
+    let (home, store) = swept(name);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    flow::answer(&store, "news", "yes").expect("news");
+    (home, store)
+}
+
+#[test]
+fn news_runs_in_short_paced_batches_until_every_site_is_searched() {
+    let (_home, store) = news_agreed("news-batches");
+    let clock = FakeClock::new();
+    let gdelt = Gdelt::new(&clock, true);
+
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    let Step::Run { command, say } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "news", "--agent"]);
+    assert!(say.contains("9 left"), "{say}");
+
+    let first = news::run(&store, &gdelt, &clock).expect("first run");
+    assert_eq!(first.searched, news::MAX_SEARCHES_PER_RUN as u32);
+    assert_eq!(first.left, 3);
+    // Requests are at least 5 seconds apart: each took 1, so 4 more waited.
+    let slept = clock.slept.borrow().clone();
+    assert_eq!(slept.len(), news::MAX_SEARCHES_PER_RUN - 1, "{slept:?}");
+    assert!(
+        slept.iter().all(|d| *d == Duration::seconds(4)),
+        "{slept:?}"
+    );
+
+    let i = flow::next_at(&store, clock.now.get()).expect("next");
+    assert!(i.say().contains("3 left"), "{}", i.say());
+    let second = news::run(&store, &gdelt, &clock).expect("second run");
+    assert_eq!((second.searched, second.left), (3, 0));
+    assert_eq!(first.with_news + second.with_news, 1);
+    // Only names went out, and every site once.
+    let urls = gdelt.urls.borrow();
+    assert_eq!(urls.len(), 9);
+    assert!(urls.iter().all(|u| !u.contains('@')), "{urls:?}");
+
+    // Searched sites are left alone for a day.
+    assert!(
+        news::pending_sites(&store, clock.now.get())
+            .expect("pending")
+            .is_empty()
+    );
+    assert_eq!(
+        news::pending_sites(&store, clock.now.get() + Duration::hours(25))
+            .expect("pending")
+            .len(),
+        9
+    );
+
+    // The review says what the news check found, and the bank's item
+    // is now a review: the site's own post first, then other outlets.
+    let (say, _) = review_page(&store, clock.now.get());
+    assert!(
+        say.contains("Recent security news names 1 of the 9 sites searched"),
+        "{say}"
+    );
+    assert!(
+        say.contains("Example Bank — review, in the news, 2026-11-19"),
+        "{say}"
+    );
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+    let bank = accounts
+        .iter()
+        .find(|a| a.site == "Example Bank")
+        .expect("bank");
+    let titles: Vec<&str> = bank.news.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "A security update from Example Bank",
+            "Example Bank customers report login problems after cyberattack",
+        ]
+    );
+    let rec = bank.recommendation.as_ref().expect("one");
+    assert_eq!(rec.code, "NEWS_RECENT");
+    assert!(
+        rec.say.contains("(bank.example, 2026-11-19)"),
+        "{}",
+        rec.say
+    );
+}
+
+#[test]
+fn news_that_cannot_reach_gdelt_records_nothing_and_can_be_skipped() {
+    let (_home, store) = news_agreed("news-offline");
+    let clock = FakeClock::new();
+    let err = news::run(&store, &Gdelt::new(&clock, false), &clock).expect_err("offline");
+    assert_eq!(err.code(), ErrorCode::Network);
+    assert!(err.to_string().contains("accountsweep skip news"), "{err}");
+    assert!(store.news_checks().expect("checks").is_empty());
+
+    // Still due, until the user skips it.
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    flow::skip(&store, "news").expect("skip");
+    let (say, _) = review_page(&store, at(0));
+    assert!(say.contains("The news check was skipped."), "{say}");
+}
+
+#[test]
+fn news_is_only_searched_after_a_yes() {
+    let (_home, store) = swept("news-consent");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(flow::answer(&store, "news", "maybe").is_err());
+    flow::answer(&store, "news", "no").expect("news");
+    let (say, _) = review_page(&store, at(0));
+    assert!(
+        !say.contains("security news") && !say.contains("news check"),
+        "{say}"
+    );
+}
+
+/// Save the report as `accountsweep report` does, at `now`.
+fn save_report(home: &TempHome, store: &Store, now: OffsetDateTime) -> PathBuf {
+    let built = report::build(store, now).expect("builds");
+    let path = report::default_path(home.path(), report::Format::Html);
+    let html = report::render(&built, report::Format::Html).expect("renders");
+    report::save(&path, &html).expect("saves");
+    report::record_saved(store, &path, now).expect("records");
+    path
+}
+
+#[test]
+fn the_report_lists_everything_with_the_plan_and_next_steps() {
+    let (home, store) = reviewing("report");
+    // A sender name written to break a web page.
+    let page = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{"message_id":"18f0000000000002","from":"\"<img src=x onerror=alert(1)> Deals\" <hi@deals.example>"}]}"#;
+    ingest::ingest(&store, Kind::GmailHeaders, page).expect("ingest");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let (_, token) = review_page(&store, at(0));
+    flow::approve_chat(&store, &token, "1 logout, 3 revoke, 5 delete", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+
+    let r = report::build(&store, at(2)).expect("builds");
+    assert_eq!(r.counts.total, 19);
+    assert_eq!(r.checks.gmail, report::CheckStatus::Done);
+    assert_eq!(r.checks.breaches.status, report::CheckStatus::Done);
+    assert_eq!(
+        (
+            r.checks.breaches.sites_checked,
+            r.checks.breaches.sites_breached
+        ),
+        (10, 2)
+    );
+    assert_eq!(r.checks.news.status, report::CheckStatus::Declined);
+    assert_eq!(r.plan.status, report::PlanStatus::Approved);
+    let steps: Vec<&str> = r.plan.steps.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(
+        steps,
+        [
+            "log out of Example Shop everywhere and change its password",
+            "revoke Example Planner's access to your Google account",
+            "delete your Forum account (you finish this step yourself)",
+        ]
+    );
+    assert_eq!(r.plan.valid_until.as_deref(), Some("2026-12-09T13:00:00Z"));
+    let shop = &r.items[0];
+    assert_eq!(shop.site, "Example Shop");
+    assert_eq!(shop.chosen, Some(UserAction::Logout));
+    assert_eq!(shop.breaches[0].matched_by, BreachMatch::Domain);
+    assert!(
+        r.next_steps[0].starts_with("Change your password at Example Shop"),
+        "{:?}",
+        r.next_steps
+    );
+    assert!(
+        r.next_steps
+            .iter()
+            .any(|s| s.contains("Do the steps in your plan yourself")),
+        "{:?}",
+        r.next_steps
+    );
+    assert_eq!(r.credits, [hibp::ATTRIBUTION]);
+
+    // JSON follows report.v1.
+    let json: Value =
+        serde_json::from_str(&report::render(&r, report::Format::Json).expect("renders"))
+            .expect("JSON");
+    let doc: Value =
+        serde_json::from_str(schemas::get("report.v1").expect("schema").json).expect("schema");
+    let validator = jsonschema::draft202012::new(&doc).expect("compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(&json)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // The page: no script can run, nothing is loaded, every name escaped.
+    let html = report::render(&r, report::Format::Html).expect("renders");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("content=\"default-src 'none'; style-src 'unsafe-inline'"));
+    assert!(html.contains(&report::escape_html(report::DISCLAIMER)));
+    assert!(
+        !html.contains("<script") && !html.contains("<img"),
+        "{html}"
+    );
+    assert!(
+        html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+        "{html}"
+    );
+    assert!(html.contains("Your choice: delete (you finish it)"));
+    assert!(html.contains("doesn&#39;t check whether your email was in it"));
+    let md = report::render(&r, report::Format::Md).expect("renders");
+    assert!(
+        md.contains("## Your plan") && md.contains("\\<img src=x"),
+        "{md}"
+    );
+
+    // Saved in the data folder; `purge` deletes it with the rest.
+    let path = save_report(&home, &store, at(2));
+    assert!(
+        fs::read_to_string(&path)
+            .expect("saved")
+            .contains("Example Shop")
+    );
+    drop(store);
+    store::purge(home.path()).expect("purges");
+    assert!(!path.exists());
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's
@@ -234,9 +1061,10 @@ fn a_short_or_stale_round_ends_the_search() {
     ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
     assert_eq!(connector_queries(&store)[0].id, "newsletters");
     ingest::ingest(&store, Kind::GmailHeaders, &page).expect("stale round 2");
+    // No more searches: the sweep moves on to the breach check.
     assert!(matches!(
         flow::next(&store).expect("next").step,
-        Step::Done { .. }
+        Step::Run { .. }
     ));
 }
 

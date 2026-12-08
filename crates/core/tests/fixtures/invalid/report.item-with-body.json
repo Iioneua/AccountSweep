@@ -1,0 +1,12 @@
+{
+  "schema": "accountsweep.report.v1", "generated_at": "2026-12-08T12:00:00Z", "version": "0.0.1", "disclaimer": "x",
+  "checks": { "gmail": "done",
+    "breaches": { "status": "not_run", "sites_checked": 0, "sites_breached": 0, "items_not_checked": 0 },
+    "news": { "status": "not_run", "sites_searched": 0, "sites_with_news": 0, "sites_not_searched": 0 } },
+  "counts": { "total": 1, "by_type": { "account": 1 }, "suggested": { "keep": 1 } },
+  "plan": { "status": "not_chosen", "steps": [] },
+  "next_steps": [],
+  "items": [ { "id": "acc_ba9876543210", "site": "Example Bank", "type": "account", "confidence": 80,
+    "suggested": "keep", "reason_code": "OK", "reason": "x", "body": "Dear customer..." } ],
+  "credits": []
+}

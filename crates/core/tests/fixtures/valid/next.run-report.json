@@ -1,0 +1,7 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "report",
+  "do": "run",
+  "command": ["accountsweep", "report", "--agent"],
+  "say": "Saving a report of what was found as a web page on this computer. Nothing is sent."
+}

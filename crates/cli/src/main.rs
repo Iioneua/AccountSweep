@@ -10,9 +10,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use accountsweep_core::flow::{self, Instruction, Step};
+use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
-use accountsweep_core::model::Account;
+use accountsweep_core::model::{Account, Breach};
+use accountsweep_core::net::Https;
+use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
+use accountsweep_core::recommend::{self, Action, Advice};
+use accountsweep_core::report;
 use accountsweep_core::store::{self, Store};
 use accountsweep_core::{Error, schemas};
 use clap::{Parser, Subcommand};
@@ -53,9 +58,11 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a source the agent can't read (e.g. no Gmail connector).
+    /// Skip a step: `gmail` (no Gmail connector), `breaches` (the breach
+    /// catalog can't be downloaded) or `news` (the news index can't be
+    /// reached).
     Skip {
-        /// Source to skip: `gmail`.
+        /// Step to skip: `gmail`, `breaches` or `news`.
         source: String,
     },
     /// Read data the agent collected (JSON on stdin).
@@ -64,6 +71,13 @@ enum Command {
         #[arg(long)]
         kind: String,
     },
+    /// Check what was found against Have I Been Pwned's public list of
+    /// breaches (downloaded at most once a day; nothing about you is sent).
+    Breaches,
+    /// Search recent security news about the sites found (opt-in; sends
+    /// only their names to GDELT, a public news index). Does a few sites per
+    /// run; `next` asks for another run while sites are left.
+    News,
     /// List what was found.
     List {
         /// Show at most this many items (agent mode defaults to 20 and may
@@ -78,6 +92,42 @@ enum Command {
     Show {
         /// Item id (from `list`).
         id: String,
+    },
+    /// Say what AccountSweep suggests for one item, and why.
+    Explain {
+        /// Item id (from `list`).
+        id: String,
+    },
+    /// Choose what to do from the review list, in your own words
+    /// ("1 logout, 5 6 revoke"). You confirm the read-back before anything
+    /// is approved.
+    Approve {
+        /// Your reply to the review list, word for word.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            requires = "list",
+            conflicts_with = "reset"
+        )]
+        chat: Option<String>,
+        /// The list the reply is about (given with the review list).
+        #[arg(long, value_name = "TOKEN")]
+        list: Option<String>,
+        /// Forget every choice and show the review again.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Save a report of what was found, your plan and next steps. By
+    /// default a web page in the data folder (it stays on this computer).
+    Report {
+        /// `html` (default), `md` or `json`. In human mode, `md` and `json`
+        /// print to the terminal unless --out is given.
+        #[arg(long, default_value = "html")]
+        format: String,
+        /// Save to this file instead (it holds your account list: keep it
+        /// private).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// Show your Basic-mode consent, or reset it.
     Consent {
@@ -123,8 +173,13 @@ impl Command {
             Command::Answer { .. } => "answer",
             Command::Skip { .. } => "skip",
             Command::Ingest { .. } => "ingest",
+            Command::Breaches => "breaches",
+            Command::News => "news",
             Command::List { .. } => "list",
             Command::Show { .. } => "show",
+            Command::Explain { .. } => "explain",
+            Command::Approve { .. } => "approve",
+            Command::Report { .. } => "report",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -257,6 +312,16 @@ struct CompactItem<'a> {
     conf: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen: Option<&'a str>,
+    /// Known breaches of the site (Have I Been Pwned).
+    #[serde(skip_serializing_if = "is_zero")]
+    breaches: usize,
+    /// Suggested action (`explain <id>` says why).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rec: Option<&'a str>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -324,17 +389,197 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 &report,
             )
         }
-        Command::List { limit, offset } => {
+        Command::Breaches => {
             let store = open_store(cli)?;
-            let accounts = store.accounts()?;
+            let report = hibp::check(&store, &Https::new()?, time::OffsetDateTime::now_utc())?;
+            let c = &report.counts;
+            let mut human = format!(
+                "Checked {} sites against the breach catalog from {}: {} with a known breach, {} couldn't be checked (site unknown).",
+                c.checked, report.catalog_date, c.breached, c.not_checked
+            );
+            for w in &report.warnings {
+                human.push_str(&format!("\nNote: {w}"));
+            }
+            human.push_str(&format!(
+                "\nRun `accountsweep list` to see them. {}",
+                hibp::ATTRIBUTION
+            ));
+            Output::same(human, &report)
+        }
+        Command::News => {
+            let store = open_store(cli)?;
+            if store.answer(flow::NEWS_KEY)?.as_deref() != Some("yes") {
+                return Err(Error::coded(
+                    ErrorCode::ConsentRequired,
+                    "the news check sends site names to GDELT, so it runs only after the user agreed; run `accountsweep next` to be asked",
+                ));
+            }
+            let report = news::run(&store, &Https::new()?, &news::SystemClock)?;
+            let mut human = format!(
+                "Searched recent news for {} sites: {} named in security news, {} couldn't be searched, {} left.",
+                report.searched,
+                report.with_news,
+                report.failed + report.skipped,
+                report.left
+            );
+            for w in &report.warnings {
+                human.push_str(&format!("\nNote: {w}"));
+            }
+            human.push_str(&format!("\n{}", news::ATTRIBUTION));
+            Output::same(human, &report)
+        }
+        Command::List { limit, offset } => {
+            let accounts = recommended_accounts(&open_store(cli)?)?;
             list_output(&accounts, *limit, *offset, mode)
         }
         Command::Show { id } => {
-            let store = open_store(cli)?;
-            let account = store.account(id)?.ok_or_else(|| {
-                Error::coded(ErrorCode::NotFound, format!("no item with id '{id}'"))
-            })?;
+            let account = recommended_account(&open_store(cli)?, id)?;
             Output::same(human_account(&account), &account)
+        }
+        Command::Explain { id } => {
+            let account = recommended_account(&open_store(cli)?, id)?;
+            let r = account.recommendation.as_ref().ok_or_else(|| {
+                Error::coded(ErrorCode::Internal, "no recommendation rule matched")
+            })?;
+            #[derive(Serialize)]
+            struct Explained<'a> {
+                id: &'a str,
+                site: &'a str,
+                rec: Action,
+                code: &'a str,
+                say: &'a str,
+                #[serde(skip_serializing_if = "<[Advice]>::is_empty")]
+                advice: &'a [Advice],
+            }
+            Output::same(
+                format!(
+                    "{} ({})\nSuggested: {}. {}\n(reason code {})",
+                    account.site,
+                    account.id,
+                    action_label(r.action),
+                    r.say,
+                    r.code
+                ),
+                &Explained {
+                    id: &account.id,
+                    site: &account.site,
+                    rec: r.action,
+                    code: &r.code,
+                    say: &r.say,
+                    advice: &r.advice,
+                },
+            )
+        }
+        Command::Approve { chat, list, reset } => {
+            let store = open_store(cli)?;
+            if *reset {
+                flow::reset_review(&store)?;
+                return Output::same(
+                    "Every choice was forgotten. Run `accountsweep next` to see the review list again.",
+                    &Recorded {
+                        recorded: "reset",
+                        next: "accountsweep next --agent",
+                    },
+                );
+            }
+            let (Some(chat), Some(list)) = (chat, list) else {
+                return Err(Error::coded(
+                    ErrorCode::Usage,
+                    "give the reply with --chat \"<reply>\" and the list it answers with --list <token> (both come with the review list from `accountsweep next`), or use --reset",
+                ));
+            };
+            let outcome = flow::approve_chat(&store, list, chat, time::OffsetDateTime::now_utc())?;
+            let human = match &outcome {
+                flow::ChatOutcome::Page { from } => {
+                    format!("Run `accountsweep next` to see the list from item {from}.")
+                }
+                flow::ChatOutcome::Nothing => {
+                    "Nothing will change. Run `accountsweep next` for the summary.".to_string()
+                }
+                flow::ChatOutcome::Selected { read_back, .. } => format!(
+                    "{read_back}\nTo approve, run `accountsweep answer approve_confirm yes` (or `no` to choose again)."
+                ),
+            };
+            #[derive(Serialize)]
+            struct Chosen<'a> {
+                #[serde(flatten)]
+                outcome: &'a flow::ChatOutcome,
+                next: &'a str,
+            }
+            Output::same(
+                human,
+                &Chosen {
+                    outcome: &outcome,
+                    next: "accountsweep next --agent",
+                },
+            )
+        }
+        Command::Report { format, out } => {
+            let format = report::Format::parse(format).ok_or_else(|| {
+                Error::coded(
+                    ErrorCode::Usage,
+                    format!("unknown report format '{format}'; use html, md or json"),
+                )
+            })?;
+            let home = home(cli)?;
+            let store = Store::open(&home)?;
+            let now = time::OffsetDateTime::now_utc();
+            let built = report::build(&store, now)?;
+            let content = report::render(&built, format)?;
+            // Machine modes never print the report itself: it holds the
+            // account list, which stays out of the agent's context.
+            let path = match out {
+                Some(path) => Some(path.clone()),
+                None if format == report::Format::Html || mode != Mode::Human => {
+                    Some(report::default_path(&home, format))
+                }
+                None => None,
+            };
+            let Some(path) = path else {
+                return Ok(Output {
+                    human: content,
+                    json: serde_json::Value::Null,
+                    agent: serde_json::Value::Null,
+                });
+            };
+            if path.is_dir() {
+                return Err(Error::coded(
+                    ErrorCode::Usage,
+                    format!("{} is a folder; give a file name", path.display()),
+                ));
+            }
+            report::save(&path, &content)?;
+            report::record_saved(&store, &path, now)?;
+            let in_data_folder = out.is_none();
+            #[derive(Serialize)]
+            struct Saved<'a> {
+                path: String,
+                format: &'a str,
+                items: usize,
+                plan: report::PlanStatus,
+                next_steps: usize,
+                next: &'a str,
+            }
+            let saved = Saved {
+                path: path.display().to_string(),
+                format: format.extension(),
+                items: built.items.len(),
+                plan: built.plan.status,
+                next_steps: built.next_steps.len(),
+                next: "accountsweep next --agent",
+            };
+            let human = if in_data_folder {
+                format!(
+                    "Report saved: {}\nOpen it in your browser. It stays on this computer; `accountsweep purge` deletes it with the rest of your data.",
+                    saved.path
+                )
+            } else {
+                format!(
+                    "Report saved: {}\nIt holds your account list: keep it private, and delete it when you no longer need it.",
+                    saved.path
+                )
+            };
+            Output::same(human, &saved)
         }
         Command::Consent { reset } => {
             let store = open_store(cli)?;
@@ -427,6 +672,32 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
     }
 }
 
+/// All items, each with its recommendation.
+fn recommended_accounts(store: &Store) -> Result<Vec<Account>, Error> {
+    let mut accounts = store.accounts()?;
+    recommend::annotate(&mut accounts, recommend::today());
+    Ok(accounts)
+}
+
+/// One item with its recommendation (computed with all items: a connected
+/// app's use is also read from the site it signs in to).
+fn recommended_account(store: &Store, id: &str) -> Result<Account, Error> {
+    recommended_accounts(store)?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| Error::coded(ErrorCode::NotFound, format!("no item with id '{id}'")))
+}
+
+/// "log out", "revoke access", ... for people.
+fn action_label(action: Action) -> &'static str {
+    match action {
+        Action::Keep => "keep",
+        Action::Logout => "log out",
+        Action::Revoke => "revoke access",
+        Action::Review => "review",
+    }
+}
+
 fn read_stdin_limited() -> Result<String, Error> {
     let mut buf = Vec::new();
     std::io::stdin()
@@ -465,6 +736,8 @@ fn list_output(
                 kind: a.kind.as_str(),
                 conf: a.confidence,
                 last_seen: a.last_seen.as_deref(),
+                breaches: a.breaches.len(),
+                rec: a.recommendation.as_ref().map(|r| r.action.as_str()),
             })
             .collect();
         let more = rest.len() - shown;
@@ -500,21 +773,29 @@ fn list_output(
         ));
     } else {
         human.push_str(&format!(
-            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}\n",
-            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST"
+            "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {:<8}  {}\n",
+            "ID", "SITE", "TYPE", "CONF", "FIRST", "LAST", "BREACHES", "SUGGESTED"
         ));
         for a in &full {
             let site: String = a.site.chars().take(32).collect();
             human.push_str(&format!(
-                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}\n",
+                "{:<17} {:<32} {:<16} {:>4}  {:<10}  {:<10}  {:<8}  {}\n",
                 a.id,
                 site,
                 a.kind.as_str(),
                 a.confidence,
                 a.first_seen.as_deref().unwrap_or("-"),
                 a.last_seen.as_deref().unwrap_or("-"),
+                match a.breaches.len() {
+                    0 => "-".to_string(),
+                    n => n.to_string(),
+                },
+                a.recommendation
+                    .as_ref()
+                    .map_or("-", |r| action_label(r.action)),
             ));
         }
+        human.push_str("Run `accountsweep explain <id>` to see why an item has its suggestion.\n");
         let after = rest.len() - full.len();
         if after > 0 {
             human.push_str(&format!(
@@ -561,11 +842,63 @@ fn human_account(a: &Account) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     line("evidence", Some(&evidence));
+    for b in &a.breaches {
+        s.push_str(&format!("  {:<11} {}\n", "breach", breach_line(b)));
+    }
+    if !a.breaches.is_empty() {
+        s.push_str(&format!("  {}\n", hibp::ATTRIBUTION));
+    }
+    for n in &a.news {
+        s.push_str(&format!(
+            "  {:<11} {} ({}, {}) [{}]\n  {:<11} {}\n",
+            "news",
+            n.title,
+            n.outlet,
+            n.seen_on,
+            news::LABEL,
+            "",
+            n.url
+        ));
+    }
+    if !a.news.is_empty() {
+        s.push_str(&format!("  {}\n", news::ATTRIBUTION));
+    }
+    if let Some(r) = &a.recommendation {
+        s.push_str(&format!(
+            "  {:<11} {} ({})\n  {:<11} {}\n",
+            "suggested",
+            action_label(r.action),
+            r.code,
+            "why",
+            r.say
+        ));
+    }
     s
+}
+
+/// "Example (2024-03-01, 1200 accounts): Email addresses, Passwords".
+fn breach_line(b: &Breach) -> String {
+    let verified = if b.verified { "" } else { ", unverified" };
+    format!(
+        "{} ({}, {} accounts{verified}): {}",
+        b.title,
+        b.breach_date,
+        b.pwn_count,
+        b.data_classes.join(", ")
+    )
 }
 
 fn human_instruction(i: &Instruction) -> String {
     match &i.step {
+        Step::AskUser {
+            input: flow::InputKind::Text,
+            say,
+            answer_with,
+            ..
+        } => format!(
+            "{say}\n\nAnswer with: {} \"<your reply>\"",
+            answer_with.join(" ")
+        ),
         Step::AskUser {
             key,
             input,
@@ -587,6 +920,9 @@ fn human_instruction(i: &Instruction) -> String {
             "Next step: your AI agent searches your Gmail with its connector ({} searches) and passes the results to `accountsweep ingest`.\nAsk your agent to continue the sweep, or run `accountsweep skip gmail` to skip Gmail.",
             queries.len()
         ),
+        Step::Run { command, say } => {
+            format!("{say}\n\nNext step: run `{}`.", command.join(" "))
+        }
         Step::Done { say } => say.clone(),
     }
 }

@@ -1,0 +1,9 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "review",
+  "do": "ask_user",
+  "key": "review",
+  "input": "text",
+  "say": "Found 3 items linked to your email: 2 accounts, 1 connected app. 1 of the 2 sites checked had a known breach (Have I Been Pwned). My suggestions, most urgent first (1-3 of 3):\n1. Example Shop — log out, breach with passwords, 2025-01-15\n2. Example Planner (app) — revoke, no sign of use in 12 months\n3. Example Bank — keep\nReply with numbers and actions (logout, revoke, delete, keep), e.g. \"1 logout, 5 6 revoke\"; \"suggested\" for all my suggestions; or \"none\". Nothing is done without your confirmation.",
+  "answer_with": ["accountsweep", "approve", "--list", "6a8f95b1905c", "--chat"]
+}

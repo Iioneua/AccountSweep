@@ -10,14 +10,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use accountsweep_core::hibp;
+use accountsweep_core::model::NewsMention;
+use accountsweep_core::news;
 use accountsweep_core::output::AGENT_OUTPUT_LIMIT;
 use accountsweep_core::rules::rules;
 use accountsweep_core::schemas;
+use accountsweep_core::store::Store;
 use serde_json::Value;
 
-/// Total agent-facing output allowed for a full fixture sweep (SPEC §5),
-/// excluding what the agent reads through its own connectors.
-const TOKEN_BUDGET_BYTES: usize = 12 * 1024;
+/// Agent-facing output allowed for discovery on the fixture inbox: consent,
+/// sources, every search and ingest, and the breach check (SPEC §5, D99).
+/// Kept apart so a query-pack change can't hide inside the whole-flow total.
+const DISCOVERY_BUDGET_BYTES: usize = 10 * 1024;
+
+/// Agent-facing output allowed for the whole fixture sweep, from consent to
+/// its last step (SPEC §5, D99), excluding what the agent reads through its
+/// own connectors and anything the user asks for on the side, such as `list`.
+const SWEEP_BUDGET_BYTES: usize = 16 * 1024;
 
 struct TempHome(PathBuf);
 
@@ -87,6 +97,48 @@ fn single_line(out: &Output, schema: &str) -> Value {
     value
 }
 
+/// Store the recorded HIBP catalog in `home`'s database, dated now.
+fn seed_catalog(home: &TempHome) {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/hibp/breaches.json"),
+    )
+    .expect("catalog fixture exists");
+    let catalog = hibp::parse_catalog(&bytes).expect("parses");
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formats");
+    Store::open(&home.0)
+        .expect("opens")
+        .replace_catalog(&catalog, &now)
+        .expect("stores");
+}
+
+/// Record a news search for every site, as if `accountsweep news` had just
+/// run: one recent mention for Example Bank, none for the rest.
+fn seed_news(home: &TempHome) {
+    let store = Store::open(&home.0).expect("opens");
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formats");
+    for site in news::sites(&store).expect("sites") {
+        let mentions = if site.name == "Example Bank" {
+            vec![NewsMention {
+                about: site.name.clone(),
+                title: "Example Bank customers report login problems after cyberattack".into(),
+                url: "https://smallnews.example/2026/11/bank-outage".into(),
+                outlet: "smallnews.example".into(),
+                seen_on: "2026-11-20".into(),
+                tier: 2,
+            }]
+        } else {
+            Vec::new()
+        };
+        store
+            .record_news(&site.domain, "ok", &mentions, &now)
+            .expect("records");
+    }
+}
+
 fn sweep_file(query_id: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../core/tests/fixtures/sweep/gmail")
@@ -109,6 +161,14 @@ impl AgentSession {
     }
 
     fn call(&mut self, args: &[&str], stdin: Option<&str>) -> Value {
+        let (value, size) = self.call_aside(args, stdin);
+        self.bytes += size;
+        value
+    }
+
+    /// Like `call`, but for something the user asks for on the side (such
+    /// as `list`): checked the same way, not counted in the sweep's budget.
+    fn call_aside(&self, args: &[&str], stdin: Option<&str>) -> (Value, usize) {
         let home = self.home.arg();
         let mut full = vec!["--agent", "--home", &home];
         full.extend_from_slice(args);
@@ -125,8 +185,25 @@ impl AgentSession {
             "`{}` printed {size} bytes; agent outputs must stay under {AGENT_OUTPUT_LIMIT}",
             args.join(" ")
         );
-        self.bytes += size;
-        value
+        (value, size)
+    }
+
+    /// Run an agent-mode command that must fail; returns its envelope.
+    fn refused(&self, args: &[&str]) -> Value {
+        let home = self.home.arg();
+        let mut full = vec!["--agent", "--home", &home];
+        full.extend_from_slice(args);
+        let out = run(&full);
+        assert!(!out.status.success(), "`{}` succeeded", args.join(" "));
+        single_line(&out, "envelope.v1")
+    }
+
+    fn assert_within(&self, budget: usize, what: &str) {
+        assert!(
+            self.bytes <= budget,
+            "agent-facing output for {what} was {} bytes; budget is {budget}",
+            self.bytes
+        );
     }
 
     /// Follow `next` through every `connector_read`, piping `results(id)`
@@ -173,17 +250,159 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let ids = s.run_searches(sweep_file);
     assert_eq!(ids.len(), rules().queries.len());
 
+    // The breach check: a recorded catalog, cached as if downloaded just
+    // now, so the command uses it and never touches the network.
+    seed_catalog(&s.home);
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "run");
+    assert_eq!(i["phase"], "enrich");
+    let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+    assert_eq!(command, ["accountsweep", "breaches", "--agent"]);
+    let report = s.call(&["breaches"], None);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["data"]["downloaded"], false);
+    assert_eq!(report["data"]["breached"], 2);
+    s.assert_within(DISCOVERY_BUDGET_BYTES, "discovery");
+
+    // The news check: asked, agreed, then run in batches of 6 sites. The
+    // results are recorded here, so `news` finds nothing left to search
+    // and never touches the network; it's called once per batch the real
+    // sweep would need, with the `next` before each.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "ask_user");
+    assert_eq!(i["key"], "news");
+    assert_eq!(i["input"], "yes_no");
+    assert_eq!(s.call(&["answer", "news", "yes"], None)["ok"], true);
+    for _ in 0..2 {
+        let i = s.call(&["next"], None);
+        let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+        assert_eq!(command, ["accountsweep", "news", "--agent"]);
+    }
+    seed_news(&s.home);
+    for _ in 0..2 {
+        let report = s.call(&["news"], None);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["data"]["left"], 0, "{report}");
+    }
+
+    // The review: a numbered list; the user's reply goes to `answer_with`
+    // word for word.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "ask_user");
+    assert_eq!(i["phase"], "review");
+    assert_eq!(i["input"], "text");
+    let say = i["say"].as_str().expect("say");
+    assert!(say.contains("Found 18 items"), "{say}");
+    assert!(say.contains("2 of the 9 sites checked"), "{say}");
+    assert!(
+        say.contains("Recent security news names 1 of the 9 sites searched"),
+        "{say}"
+    );
+    assert!(say.contains("\n1. Example Shop — log out"), "{say}");
+    let mut reply: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    reply.push("1 logout, 4 delete".into());
+    let args: Vec<&str> = reply[1..].iter().map(String::as_str).collect();
+    let chosen = s.call(&args, None);
+    assert_eq!(chosen["data"]["result"], "selected", "{chosen}");
+    assert_eq!(chosen["data"]["items"], 2, "{chosen}");
+
+    // The read-back, and the user's explicit yes.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "approve");
+    assert_eq!(i["key"], "approve_confirm");
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.starts_with("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your "),
+        "{say}"
+    );
+    assert!(say.contains("(you finish this step yourself)"), "{say}");
+    let mut confirm: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    confirm.push("yes".into());
+    let args: Vec<&str> = confirm[1..].iter().map(String::as_str).collect();
+    assert_eq!(s.call(&args, None)["ok"], true);
+
+    // The report: saved as a web page in the data folder. The agent gets
+    // its path and counts, never the account list.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "run");
+    assert_eq!(i["phase"], "report");
+    let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+    assert_eq!(command, ["accountsweep", "report", "--agent"]);
+    let saved = s.call(&["report"], None);
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["plan"], "approved", "{saved}");
+    assert_eq!(saved["data"]["items"], 18, "{saved}");
+    assert!(!saved.to_string().contains("Example Shop"), "{saved}");
+    let path = PathBuf::from(saved["data"]["path"].as_str().expect("path"));
+    assert_eq!(path, s.home.0.join("report.html"));
+    let page = fs::read_to_string(&path).expect("report saved");
+    assert!(page.contains("Example Shop") && !page.contains("<script"));
+
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
-    assert!(i["say"].as_str().expect("say").contains("Found 18 items"));
-
-    let list = s.call(&["list"], None);
-    assert_eq!(list["data"]["total"], 18);
-
+    let say = i["say"].as_str().expect("say");
     assert!(
-        s.bytes <= TOKEN_BUDGET_BYTES,
-        "agent-facing output was {} bytes; budget is {TOKEN_BUDGET_BYTES}",
-        s.bytes
+        say.contains("You approved: log out of 1, delete 1."),
+        "{say}"
+    );
+    assert!(
+        say.contains("Your report is saved on this computer: "),
+        "{say}"
+    );
+    s.assert_within(SWEEP_BUDGET_BYTES, "the whole sweep");
+
+    // The user asking for the list afterwards isn't part of the sweep.
+    let (list, _) = s.call_aside(&["list"], None);
+    assert_eq!(list["data"]["total"], 18);
+    let breached = list["data"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["breaches"].as_u64().unwrap_or(0) > 0)
+        .count();
+    assert_eq!(breached, 2, "{list}");
+    let items = list["data"]["items"].as_array().expect("items");
+    assert!(items.iter().all(|item| item["rec"].is_string()), "{list}");
+
+    // "Why?" for the breached shop: a short prepared reason.
+    let shop = items
+        .iter()
+        .find(|item| item["site"] == "Example Shop")
+        .expect("shop");
+    let id = shop["id"].as_str().expect("id");
+    assert_eq!(shop["rec"], "logout");
+    let (why, _) = s.call_aside(&["explain", id], None);
+    assert_eq!(why["data"]["rec"], "logout", "{why}");
+    assert_eq!(why["data"]["code"], "BREACH_DOMAIN_PW", "{why}");
+    assert_eq!(why["data"]["advice"][0], "change_password", "{why}");
+    let reason = why["data"]["say"].as_str().expect("say");
+    assert!(reason.contains("2025-01-15"), "{reason}");
+
+    // The bank is in the news: a review, with the headline as the reason,
+    // and `show` lists the mention with GDELT's attribution.
+    let bank = items
+        .iter()
+        .find(|item| item["site"] == "Example Bank")
+        .expect("bank");
+    let bank_id = bank["id"].as_str().expect("id");
+    let (why, _) = s.call_aside(&["explain", bank_id], None);
+    assert_eq!(why["data"]["code"], "NEWS_RECENT", "{why}");
+    assert_eq!(why["data"]["rec"], "review", "{why}");
+    let home = s.home.arg();
+    let out = run(&["--home", &home, "show", bank_id]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Example Bank customers report login problems after cyberattack (smallnews.example, 2026-11-20) [news mention]"),
+        "{text}"
+    );
+    assert!(text.contains(news::ATTRIBUTION), "{text}");
+
+    let out = run(&["--agent", "--home", &home, "explain", "acc_000000000000"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        single_line(&out, "envelope.v1")["error"]["code"],
+        "NOT_FOUND"
     );
 }
 
@@ -355,4 +574,117 @@ fn errors_in_human_mode_go_to_stderr_only() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown schema"));
+}
+
+#[test]
+fn review_pages_refuses_stale_lists_and_resets() {
+    let mut s = AgentSession::new("review");
+    s.call(&["answer", "consent", "yes"], None);
+    s.call(&["answer", "sources", "gmail"], None);
+    let items: Vec<String> = (1..=30)
+        .map(|n| {
+            format!(
+                r#"{{"message_id":"<r{n}@site{n:02}.example>","from":"Example Site {n:02} <hi@site{n:02}.example>"}}"#
+            )
+        })
+        .collect();
+    let batch = format!(
+        r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{}]}}"#,
+        items.join(",")
+    );
+    s.call(&["ingest", "--kind", "gmail_headers"], Some(&batch));
+    s.call(&["skip", "gmail"], None);
+    s.call(&["skip", "breaches"], None);
+    s.call(&["answer", "news", "no"], None);
+
+    // 30 items don't fit on one page; "more" shows the rest.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["key"], "review");
+    let say = i["say"].as_str().expect("say");
+    assert!(say.contains("\"more\""), "{say}");
+    let shown = say.lines().filter(|l| l.contains(" — ")).count();
+    assert!((1..30).contains(&shown), "{say}");
+    let answer_with: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    let mut more: Vec<&str> = answer_with[1..].iter().map(String::as_str).collect();
+    more.push("more");
+    let page = s.call(&more, None);
+    assert_eq!(page["data"]["result"], "page");
+    assert_eq!(page["data"]["from"], shown + 1);
+    let i = s.call(&["next"], None);
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.starts_with(&format!("More of my suggestions ({}-", shown + 1)),
+        "{say}"
+    );
+
+    // A reply to another list is refused.
+    let stale = s.refused(&["approve", "--list", "000000000000", "--chat", "1 delete"]);
+    assert_eq!(stale["error"]["code"], "LIST_CHANGED");
+
+    // A reply starting with "-" reaches the parser (not the option parser),
+    // which refuses it; then a reset: the review starts over from item 1.
+    let mut pick: Vec<&str> = answer_with[1..].iter().map(String::as_str).collect();
+    pick.push("-1 delete");
+    assert_eq!(s.refused(&pick)["error"]["code"], "INVALID_ANSWER");
+    assert_eq!(s.call(&["approve", "--reset"], None)["ok"], true);
+    let i = s.call(&["next"], None);
+    assert!(
+        i["say"]
+            .as_str()
+            .expect("say")
+            .contains("most urgent first (1-"),
+        "{i}"
+    );
+}
+
+#[test]
+fn report_formats_go_to_files_or_the_terminal_never_to_the_agent() {
+    let home = TempHome::new("report");
+    let h = home.arg();
+    run(&["--home", &h, "answer", "consent", "yes"]);
+    run(&["--home", &h, "answer", "sources", "gmail"]);
+    run_with_stdin(
+        &["--home", &h, "ingest", "--kind", "gmail_headers"],
+        Some(&sweep_file("signups")),
+    );
+
+    // People can read Markdown in the terminal; nothing is saved.
+    let out = run(&["--home", &h, "report", "--format", "md"]);
+    assert!(out.status.success());
+    let md = String::from_utf8_lossy(&out.stdout);
+    assert!(md.starts_with("# AccountSweep report"), "{md}");
+    assert!(md.contains("You haven't chosen anything yet."), "{md}");
+    assert!(!home.0.join("report.md").exists());
+
+    // JSON to a chosen file follows report.v1.
+    let file = home.0.join("mine.json");
+    let file_arg = file.to_string_lossy().into_owned();
+    let out = run(&[
+        "--home", &h, "report", "--format", "json", "--out", &file_arg,
+    ]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("keep it private"));
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(&file).expect("saved")).expect("JSON");
+    assert_eq!(doc["schema"], "accountsweep.report.v1");
+    assert_eq!(doc["plan"]["status"], "not_chosen");
+
+    // An agent gets the path, never the content, whatever the format.
+    let out = run(&["--agent", "--home", &h, "report", "--format", "md"]);
+    let env = single_line(&out, "envelope.v1");
+    assert_eq!(env["ok"], true, "{env}");
+    assert!(home.0.join("report.md").exists());
+    assert!(!env.to_string().contains("AccountSweep report"), "{env}");
+
+    let out = run(&["--agent", "--home", &h, "report", "--format", "xml"]);
+    assert!(!out.status.success());
+    assert_eq!(single_line(&out, "envelope.v1")["error"]["code"], "USAGE");
+
+    // `purge` deletes reports in the data folder (not files saved elsewhere).
+    fs::remove_file(&file).expect("removes");
+    run(&["--home", &h, "report"]);
+    assert!(home.0.join("report.html").exists());
+    assert!(run(&["--home", &h, "purge", "--yes"]).status.success());
+    assert!(!home.0.join("report.html").exists());
+    assert!(!home.0.join("report.md").exists());
 }

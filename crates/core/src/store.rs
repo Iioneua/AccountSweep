@@ -12,10 +12,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::classify::match_key;
+use crate::classify::{match_key, site_match_keys};
 use crate::error::Result;
 use crate::model::{
-    Account, AccountType, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE, site_confidence,
+    Account, AccountType, Breach, BreachMatch, NAMED_APP_CONFIDENCE, NewsMention,
+    UNNAMED_ALERT_CONFIDENCE, site_confidence,
 };
 use crate::rules::{Category, rules};
 
@@ -23,7 +24,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 6;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -80,6 +81,116 @@ ALTER TABLE query_runs ADD COLUMN last_new_items INTEGER NOT NULL DEFAULT 0;
 const MIGRATION_3: &str = "
 ALTER TABLE accounts ADD COLUMN signed_in_with TEXT;
 ";
+
+/// The breach check: HIBP's catalog (public data, replaced on each
+/// download), which items match which breach, and small state values.
+const MIGRATION_4: &str = "
+CREATE TABLE breach_catalog (
+    name         TEXT PRIMARY KEY,
+    title        TEXT NOT NULL,
+    domain       TEXT NOT NULL,
+    breach_date  TEXT NOT NULL,
+    added_date   TEXT NOT NULL,
+    pwn_count    INTEGER NOT NULL,
+    data_classes TEXT NOT NULL,
+    verified     INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX breach_catalog_domain ON breach_catalog(domain);
+
+CREATE TABLE account_breaches (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    breach_name TEXT NOT NULL,
+    match       TEXT NOT NULL,
+    PRIMARY KEY (account_id, breach_name)
+) STRICT;
+
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+";
+
+/// The user's choices from the review: one row per item to act on, bound to
+/// the item's domain at the time (an item whose domain changed is no longer
+/// approved). `pending` rows wait for the user's explicit yes to the
+/// read-back; `approved` rows have it.
+const MIGRATION_5: &str = "
+CREATE TABLE approvals (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'approved')),
+    action      TEXT NOT NULL CHECK (action IN ('logout', 'revoke', 'delete')),
+    domain      TEXT,
+    position    INTEGER NOT NULL,
+    selected_at TEXT NOT NULL,
+    approved_at TEXT,
+    PRIMARY KEY (account_id, status)
+) STRICT;
+";
+
+/// The opt-in news check: when each site (registrable domain) was searched,
+/// how it went, and the articles kept (public news, replaced on each search).
+const MIGRATION_6: &str = "
+CREATE TABLE news_checks (
+    domain     TEXT PRIMARY KEY,
+    status     TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'skipped')),
+    checked_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE news_mentions (
+    domain  TEXT NOT NULL REFERENCES news_checks(domain) ON DELETE CASCADE,
+    rank    INTEGER NOT NULL,
+    about   TEXT NOT NULL,
+    title   TEXT NOT NULL,
+    url     TEXT NOT NULL,
+    outlet  TEXT NOT NULL,
+    seen_on TEXT NOT NULL,
+    tier    INTEGER NOT NULL,
+    PRIMARY KEY (domain, rank)
+) STRICT;
+";
+
+/// `meta` key: when the breach catalog was downloaded (RFC 3339).
+const CATALOG_FETCHED_AT: &str = "hibp_catalog_fetched_at";
+/// `meta` key: when items were last matched against the catalog.
+const BREACHES_CHECKED_AT: &str = "breaches_checked_at";
+
+/// What the breach check looked at. Sites are counted once however many
+/// items share their domain (several publications on one newsletter
+/// platform are one account at the platform).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BreachCounts {
+    /// Sites (distinct domains of site items) matched against the catalog.
+    pub checked: u32,
+    /// Site items without a domain (bulk-relay mail): not checked.
+    pub not_checked: u32,
+    /// Checked sites with at least one known breach.
+    pub breached: u32,
+}
+
+/// One site's news check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsCheck {
+    /// `ok`, `failed` or `skipped`.
+    pub status: String,
+    /// When it ran (RFC 3339).
+    pub checked_at: String,
+    /// Articles kept.
+    pub mentions: u32,
+}
+
+/// One stored choice from the review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChoice {
+    /// The item.
+    pub account_id: String,
+    /// `logout`, `revoke` or `delete`.
+    pub action: String,
+    /// When it was chosen (RFC 3339).
+    pub selected_at: String,
+    /// When the user confirmed it (RFC 3339), for approved rows.
+    pub approved_at: Option<String>,
+}
 
 /// What is known about one search that ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +307,14 @@ impl Store {
         let version: i32 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        for (target, sql) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+        for (target, sql) in [
+            (1, MIGRATION_1),
+            (2, MIGRATION_2),
+            (3, MIGRATION_3),
+            (4, MIGRATION_4),
+            (5, MIGRATION_5),
+            (6, MIGRATION_6),
+        ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
                 tx.execute_batch(sql)?;
@@ -204,7 +322,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 3, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 6, "add the new migration above");
         Ok(())
     }
 
@@ -399,12 +517,7 @@ impl Store {
         let rows = stmt
             .query_map([], row_to_account)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|mut a| {
-                a.evidence = self.evidence(&a.id)?;
-                Ok(a)
-            })
-            .collect()
+        rows.into_iter().map(|a| self.fill(a)).collect()
     }
 
     /// One item by id.
@@ -419,13 +532,7 @@ impl Store {
                 row_to_account,
             )
             .optional()?;
-        match found {
-            Some(mut a) => {
-                a.evidence = self.evidence(&a.id)?;
-                Ok(Some(a))
-            }
-            None => Ok(None),
-        }
+        found.map(|a| self.fill(a)).transpose()
     }
 
     fn evidence(&self, id: &str) -> Result<BTreeMap<String, u32>> {
@@ -436,6 +543,301 @@ impl Store {
             .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
             .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
         Ok(map)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Record a site's news check, replacing the earlier one.
+    pub fn record_news(
+        &self,
+        domain: &str,
+        status: &str,
+        mentions: &[NewsMention],
+        checked_at: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM news_checks WHERE domain = ?1", [domain])?;
+        tx.execute(
+            "INSERT INTO news_checks (domain, status, checked_at) VALUES (?1, ?2, ?3)",
+            params![domain, status, checked_at],
+        )?;
+        for (rank, m) in mentions.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO news_mentions (domain, rank, about, title, url, outlet, seen_on, tier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    domain,
+                    i64::try_from(rank).unwrap_or(i64::MAX),
+                    m.about,
+                    m.title,
+                    m.url,
+                    m.outlet,
+                    m.seen_on,
+                    m.tier
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every site's news check, by domain.
+    pub fn news_checks(&self) -> Result<BTreeMap<String, NewsCheck>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.domain, c.status, c.checked_at,
+                    (SELECT COUNT(*) FROM news_mentions m WHERE m.domain = c.domain)
+             FROM news_checks c",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    NewsCheck {
+                        status: r.get(1)?,
+                        checked_at: r.get(2)?,
+                        mentions: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    /// News kept for a site, best first.
+    fn news_of(&self, domain: &str) -> Result<Vec<NewsMention>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT about, title, url, outlet, seen_on, tier FROM news_mentions
+             WHERE domain = ?1 ORDER BY rank",
+        )?;
+        let rows = stmt
+            .query_map([domain], |r| {
+                Ok(NewsMention {
+                    about: r.get(0)?,
+                    title: r.get(1)?,
+                    url: r.get(2)?,
+                    outlet: r.get(3)?,
+                    seen_on: r.get(4)?,
+                    tier: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Breaches and news of a loaded item.
+    fn fill(&self, mut a: Account) -> Result<Account> {
+        a.evidence = self.evidence(&a.id)?;
+        a.breaches = self.breaches_of(&a.id)?;
+        if a.provider.is_none()
+            && let Some(domain) = &a.domain
+        {
+            a.news = self.news_of(domain)?;
+        }
+        Ok(a)
+    }
+
+    /// A small state value.
+    pub fn meta_value(&self, key: &str) -> Result<Option<String>> {
+        self.meta(key)
+    }
+
+    /// Set (or, with `None`, remove) a small state value.
+    pub fn set_meta_value(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => {
+                let tx = self.conn.unchecked_transaction()?;
+                set_meta(&tx, key, v)?;
+                tx.commit()?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM meta WHERE key = ?1", [key])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the pending selection (waiting for the user's yes) with
+    /// `choices`, in the order given, each bound to the item's current domain.
+    pub fn set_pending_selection(&self, choices: &[(String, &str)], now: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM approvals WHERE status = 'pending'", [])?;
+        for (position, (id, action)) in choices.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO approvals (account_id, status, action, domain, position, selected_at)
+                 SELECT id, 'pending', ?2, domain, ?3, ?4 FROM accounts WHERE id = ?1",
+                params![id, action, i64::try_from(position).unwrap_or(i64::MAX), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The user said yes to the read-back: the pending selection replaces
+    /// any earlier approvals. Returns how many items were approved.
+    pub fn approve_pending(&self, now: &str) -> Result<u32> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM approvals WHERE status = 'approved'", [])?;
+        let n = tx.execute(
+            "UPDATE approvals SET status = 'approved', approved_at = ?1 WHERE status = 'pending'",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Forget choices: the pending selection only, or everything.
+    pub fn clear_approvals(&self, pending_only: bool) -> Result<()> {
+        if pending_only {
+            self.conn
+                .execute("DELETE FROM approvals WHERE status = 'pending'", [])?;
+        } else {
+            self.conn.execute("DELETE FROM approvals", [])?;
+        }
+        Ok(())
+    }
+
+    /// Stored choices with one status (`pending` or `approved`), in the
+    /// order chosen. Rows whose item's domain changed since are left out.
+    pub fn choices(&self, status: &str) -> Result<Vec<StoredChoice>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ap.account_id, ap.action, ap.selected_at, ap.approved_at
+             FROM approvals ap JOIN accounts a ON a.id = ap.account_id
+             WHERE ap.status = ?1 AND ap.domain IS a.domain
+             ORDER BY ap.position",
+        )?;
+        let rows = stmt
+            .query_map([status], |r| {
+                Ok(StoredChoice {
+                    account_id: r.get(0)?,
+                    action: r.get(1)?,
+                    selected_at: r.get(2)?,
+                    approved_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// When the breach catalog was downloaded (RFC 3339), if ever.
+    pub fn catalog_fetched_at(&self) -> Result<Option<String>> {
+        self.meta(CATALOG_FETCHED_AT)
+    }
+
+    /// When items were last matched against the breach catalog, if ever.
+    pub fn breaches_checked_at(&self) -> Result<Option<String>> {
+        self.meta(BREACHES_CHECKED_AT)
+    }
+
+    /// When any item last changed (RFC 3339), if there are items.
+    pub fn items_changed_at(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT MAX(updated_at) FROM accounts", [], |r| r.get(0))?)
+    }
+
+    /// Replace the stored breach catalog with a new download.
+    pub fn replace_catalog(&self, catalog: &[Breach], fetched_at: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM account_breaches", [])?;
+        tx.execute("DELETE FROM breach_catalog", [])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO breach_catalog
+                 (name, title, domain, breach_date, added_date, pwn_count, data_classes, verified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for b in catalog {
+                let classes =
+                    serde_json::to_string(&b.data_classes).unwrap_or_else(|_| "[]".into());
+                insert.execute(params![
+                    b.name,
+                    b.title,
+                    b.domain,
+                    b.breach_date,
+                    b.added_date,
+                    i64::try_from(b.pwn_count).unwrap_or(i64::MAX),
+                    classes,
+                    b.verified,
+                ])?;
+            }
+        }
+        set_meta(&tx, CATALOG_FETCHED_AT, fetched_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Match every site item against the stored catalog by domain, replacing
+    /// earlier matches. Items from Google or Microsoft alerts (connected
+    /// apps, sign-ins) aren't site accounts and are left out.
+    pub fn match_breaches(&self, checked_at: &str) -> Result<BreachCounts> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM account_breaches", [])?;
+        tx.execute(
+            "INSERT INTO account_breaches (account_id, breach_name, match)
+             SELECT a.id, c.name, 'domain'
+             FROM accounts a JOIN breach_catalog c ON c.domain = a.domain
+             WHERE a.provider IS NULL",
+            [],
+        )?;
+        set_meta(&tx, BREACHES_CHECKED_AT, checked_at)?;
+        tx.commit()?;
+        self.breach_counts()
+    }
+
+    /// Item counts of the last breach check, from what is stored now.
+    pub fn breach_counts(&self) -> Result<BreachCounts> {
+        Ok(self.conn.query_row(
+            "SELECT
+                COUNT(DISTINCT domain),
+                COUNT(*) FILTER (WHERE domain IS NULL),
+                (SELECT COUNT(DISTINCT a.domain)
+                 FROM account_breaches ab JOIN accounts a ON a.id = ab.account_id)
+             FROM accounts WHERE provider IS NULL",
+            [],
+            |r| {
+                Ok(BreachCounts {
+                    checked: r.get(0)?,
+                    not_checked: r.get(1)?,
+                    breached: r.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    /// Known breaches of one item, newest first.
+    fn breaches_of(&self, id: &str) -> Result<Vec<Breach>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.name, c.title, c.domain, c.breach_date, c.added_date, c.pwn_count,
+                    c.data_classes, c.verified, ab.match
+             FROM account_breaches ab JOIN breach_catalog c ON c.name = ab.breach_name
+             WHERE ab.account_id = ?1
+             ORDER BY c.breach_date DESC, c.name ASC",
+        )?;
+        let rows = stmt
+            .query_map([id], |r| {
+                let classes: String = r.get(6)?;
+                let pwn: i64 = r.get(5)?;
+                let matched: String = r.get(8)?;
+                Ok(Breach {
+                    name: r.get(0)?,
+                    title: r.get(1)?,
+                    domain: r.get(2)?,
+                    breach_date: r.get(3)?,
+                    added_date: r.get(4)?,
+                    pwn_count: u64::try_from(pwn).unwrap_or(0),
+                    data_classes: serde_json::from_str(&classes).unwrap_or_default(),
+                    verified: r.get(7)?,
+                    matched_by: BreachMatch::parse(&matched),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Item counts by type.
@@ -453,6 +855,15 @@ impl Store {
     }
 }
 
+fn set_meta(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let kind: String = r.get(3)?;
     let confidence: i64 = r.get(6)?;
@@ -467,6 +878,9 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         first_seen: r.get(7)?,
         last_seen: r.get(8)?,
         evidence: BTreeMap::new(),
+        breaches: Vec::new(),
+        news: Vec::new(),
+        recommendation: None,
         status: r.get(9)?,
         signed_in_with: r.get(10)?,
     })
@@ -490,19 +904,14 @@ fn connected_apps(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<String, Str
 }
 
 /// The provider a site item's user signed in with, when a connected app has
-/// the same name as the site or its domain. A publication on a newsletter
-/// platform is matched by its own name only, not the platform's.
+/// the same name as the site or its domain.
 fn signed_in_with(
     apps: &BTreeMap<String, String>,
     site: &str,
     domain: Option<&str>,
 ) -> Option<String> {
-    let by_domain = domain
-        .filter(|d| !rules().senders.platforms.contains(*d))
-        .and_then(match_key);
-    [by_domain, match_key(site)]
+    site_match_keys(site, domain, rules())
         .into_iter()
-        .flatten()
         .find_map(|key| apps.get(&key).cloned())
 }
 
@@ -571,6 +980,21 @@ pub fn purge(home: &Path) -> Result<bool> {
         let path = home.join(format!("{DB_FILE}{suffix}"));
         if path.exists() {
             fs::remove_file(path)?;
+        }
+    }
+    // Reports saved in the data folder hold the account list too.
+    for format in [
+        crate::report::Format::Html,
+        crate::report::Format::Md,
+        crate::report::Format::Json,
+    ] {
+        let path = crate::report::default_path(home, format);
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        for p in [path, PathBuf::from(tmp)] {
+            if p.exists() {
+                fs::remove_file(p)?;
+            }
         }
     }
     // Remove the folder only if nothing else is in it.

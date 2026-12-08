@@ -44,6 +44,12 @@ pub const ALL: &[Schema] = &[
         json: include_str!("../schemas/ingest-page-items.v1.schema.json"),
     },
     Schema {
+        name: "report.v1",
+        id: "urn:accountsweep:schema:report:v1",
+        summary: "Report of what was found, the plan and next steps (`report --format json`)",
+        json: include_str!("../schemas/report.v1.schema.json"),
+    },
+    Schema {
         name: "recipe.v1",
         id: "urn:accountsweep:schema:recipe:v1",
         summary: "Site recipe (TOML) describing a logout/revoke/delete action",

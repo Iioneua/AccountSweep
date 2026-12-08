@@ -39,6 +39,11 @@ pub enum ErrorCode {
     Usage,
     /// The local database could not be read or written.
     Storage,
+    /// A download failed, or a host isn't on the network allow-list.
+    Network,
+    /// A reply to the review names a list that has changed since it was
+    /// shown; show the new list.
+    ListChanged,
     /// An unexpected internal failure.
     Internal,
 }
@@ -58,6 +63,8 @@ impl ErrorCode {
             ErrorCode::NotFound => "NOT_FOUND",
             ErrorCode::Usage => "USAGE",
             ErrorCode::Storage => "STORAGE",
+            ErrorCode::Network => "NETWORK",
+            ErrorCode::ListChanged => "LIST_CHANGED",
             ErrorCode::Internal => "INTERNAL",
         }
     }
@@ -168,6 +175,8 @@ mod tests {
             ErrorCode::NotFound,
             ErrorCode::Usage,
             ErrorCode::Storage,
+            ErrorCode::Network,
+            ErrorCode::ListChanged,
             ErrorCode::Internal,
         ];
         for code in all {

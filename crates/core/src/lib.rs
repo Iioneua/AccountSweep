@@ -7,9 +7,15 @@
 pub mod classify;
 pub mod error;
 pub mod flow;
+pub mod hibp;
 pub mod ingest;
 pub mod model;
+pub mod net;
+pub mod news;
 pub mod output;
+pub mod recommend;
+pub mod report;
+pub mod review;
 pub mod rules;
 pub mod schemas;
 pub mod store;
