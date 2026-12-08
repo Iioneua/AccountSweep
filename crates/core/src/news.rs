@@ -395,10 +395,21 @@ fn wait_for_gap(store: &Store, clock: &dyn Clock) -> Result<()> {
     Ok(())
 }
 
+/// When GDELT refuses the first search of a run (HTTP 429). It does so even
+/// to a single request after a long pause when it's busy or limits the
+/// user's network, so this isn't a pacing problem the tool can fix.
+pub const REFUSED_MESSAGE: &str = "GDELT (the news index) is refusing requests from this network right now: it answered 429 Too Many Requests to the first search, although AccountSweep waits 5 seconds between searches. This usually passes. Try again later (`accountsweep news`), or run `accountsweep skip news` to finish without the news check.";
+
+/// When GDELT refuses a later search of a run (HTTP 429).
+const SLOWED_DOWN_WARNING: &str = "GDELT stopped answering (429 Too Many Requests), so this run ended early; the sites left are searched in the next run.";
+
 /// Search the news for the sites not searched yet: at most
 /// [`MAX_SEARCHES_PER_RUN`], none starting after [`RUN_TIME_BUDGET`]. If
 /// GDELT can't be reached at all, nothing is recorded and the run fails with
-/// `NETWORK`; a failure after that only marks that site as not checked.
+/// `NETWORK`; another failure after that only marks that site as not
+/// checked. A refusal (HTTP 429) ends the run without marking the site: on
+/// the first search it fails with [`REFUSED_MESSAGE`], later the sites left
+/// wait for the next run.
 pub fn run(store: &Store, fetch: &dyn Fetch, clock: &dyn Clock) -> Result<NewsReport> {
     let rules = news_rules();
     let start = clock.now();
@@ -416,8 +427,18 @@ pub fn run(store: &Store, fetch: &dyn Fetch, clock: &dyn Clock) -> Result<NewsRe
         wait_for_gap(store, clock)?;
         store.set_meta_value(LAST_REQUEST_KEY, Some(&timestamp(clock.now())))?;
         attempted += 1;
+        let first = report.searched == 0 && report.failed == 0;
         let outcome = match fetch.get(&search_url(&name, rules)) {
-            Err(e) if report.searched == 0 && report.failed == 0 => {
+            // GDELT refuses: this site isn't searched, and no other site is
+            // tried (each would get the same answer).
+            Err(Error::HttpStatus { status: 429, .. }) if first => {
+                return Err(Error::coded(ErrorCode::Network, REFUSED_MESSAGE));
+            }
+            Err(Error::HttpStatus { status: 429, .. }) => {
+                report.warnings.push(SLOWED_DOWN_WARNING.into());
+                break;
+            }
+            Err(e) if first => {
                 return Err(Error::coded(
                     ErrorCode::Network,
                     format!("{e}. To finish without the news check, run `accountsweep skip news`."),

@@ -666,6 +666,8 @@ impl news::Clock for FakeClock {
 struct Gdelt<'a> {
     clock: &'a FakeClock,
     online: bool,
+    /// Refuse (HTTP 429) from this request on (0 = the first).
+    refuse_from: Option<usize>,
     urls: std::cell::RefCell<Vec<String>>,
 }
 
@@ -674,7 +676,14 @@ impl<'a> Gdelt<'a> {
         Gdelt {
             clock,
             online,
+            refuse_from: None,
             urls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+    fn refusing_from(clock: &'a FakeClock, request: usize) -> Self {
+        Gdelt {
+            refuse_from: Some(request),
+            ..Gdelt::new(clock, true)
         }
     }
 }
@@ -684,6 +693,16 @@ impl Fetch for Gdelt<'_> {
         assert!(url.starts_with(news::API_URL), "{url}");
         self.urls.borrow_mut().push(url.to_string());
         self.clock.advance(Duration::seconds(1));
+        if self
+            .refuse_from
+            .is_some_and(|n| self.urls.borrow().len() > n)
+        {
+            return Err(accountsweep_core::Error::HttpStatus {
+                host: "api.gdeltproject.org".into(),
+                status: 429,
+                reason: "Too Many Requests".into(),
+            });
+        }
         if !self.online {
             return Err(accountsweep_core::Error::coded(
                 ErrorCode::Network,
@@ -810,6 +829,32 @@ fn news_that_cannot_reach_gdelt_records_nothing_and_can_be_skipped() {
     flow::skip(&store, "news").expect("skip");
     let (say, _) = review_page(&store, at(0));
     assert!(say.contains("The news check was skipped."), "{say}");
+}
+
+#[test]
+fn a_refusing_gdelt_ends_the_run_without_marking_sites() {
+    // Refused at once: nothing recorded, and the message says why.
+    let (_home, store) = news_agreed("news-refused");
+    let clock = FakeClock::new();
+    let err = news::run(&store, &Gdelt::refusing_from(&clock, 0), &clock).expect_err("429");
+    assert_eq!(err.code(), ErrorCode::Network);
+    assert_eq!(err.to_string(), news::REFUSED_MESSAGE);
+    assert!(store.news_checks().expect("checks").is_empty());
+
+    // Refused after two searches: those two count, the run stops there,
+    // and the refused site waits for the next run like the rest.
+    let (_home, store) = news_agreed("news-slowed");
+    let clock = FakeClock::new();
+    let gdelt = Gdelt::refusing_from(&clock, 2);
+    let report = news::run(&store, &gdelt, &clock).expect("partial run");
+    assert_eq!(gdelt.urls.borrow().len(), 3);
+    assert_eq!((report.searched, report.failed, report.left), (2, 0, 7));
+    assert!(report.warnings[0].contains("429"), "{:?}", report.warnings);
+    assert_eq!(store.news_checks().expect("checks").len(), 2);
+    assert!(matches!(
+        flow::next_at(&store, clock.now.get()).expect("next").step,
+        Step::Run { .. }
+    ));
 }
 
 #[test]
