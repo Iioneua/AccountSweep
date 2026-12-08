@@ -13,6 +13,7 @@ pub mod model;
 pub mod net;
 pub mod output;
 pub mod recommend;
+pub mod review;
 pub mod rules;
 pub mod schemas;
 pub mod store;

@@ -22,6 +22,8 @@ const RECOMMENDATIONS_TOML: &str = include_str!("../data/recommendations.toml");
 
 /// Longest reason text a rule may have, before placeholders are filled.
 pub const MAX_SAY_LEN: usize = 400;
+/// Longest short reason (for the review list), before placeholders are filled.
+pub const MAX_SHORT_LEN: usize = 60;
 /// Longest `idle_months` (20 years).
 pub const MAX_IDLE_MONTHS: u32 = 240;
 const MAX_RULES: usize = 50;
@@ -95,6 +97,8 @@ pub struct Rule {
     pub advice: Vec<Advice>,
     /// Reason template.
     pub say: String,
+    /// Short reason template, for the numbered review list.
+    pub short: Option<String>,
     /// Item types it applies to (empty: all).
     #[serde(default)]
     pub types: Vec<AccountType>,
@@ -148,6 +152,9 @@ pub struct Recommendation {
     pub code: String,
     /// The reason, ready to show the user.
     pub say: String,
+    /// The reason in a few words, for the review list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
     /// Extra steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advice: Vec<Advice>,
@@ -216,19 +223,23 @@ impl RuleSet {
             if !codes.insert(code.clone()) {
                 return Err(format!("recommendations.toml: duplicate code '{code}'"));
             }
-            let say_len = rule.say.chars().count();
-            if !(1..=MAX_SAY_LEN).contains(&say_len) || rule.say.chars().any(char::is_control) {
-                return Err(format!(
-                    "recommendations.toml: {code}: say must be 1-{MAX_SAY_LEN} characters on one line"
-                ));
-            }
-            for name in placeholders(&rule.say)
-                .map_err(|e| format!("recommendations.toml: {code}: say {e}"))?
-            {
-                if !rule.can_fill(name) {
+            let templates = std::iter::once(("say", &rule.say, MAX_SAY_LEN))
+                .chain(rule.short.iter().map(|s| ("short", s, MAX_SHORT_LEN)));
+            for (field, text, max) in templates {
+                let len = text.chars().count();
+                if !(1..=max).contains(&len) || text.chars().any(char::is_control) {
                     return Err(format!(
-                        "recommendations.toml: {code}: '{{{name}}}' is unknown or needs a condition this rule doesn't have"
+                        "recommendations.toml: {code}: {field} must be 1-{max} characters on one line"
                     ));
+                }
+                for name in placeholders(text)
+                    .map_err(|e| format!("recommendations.toml: {code}: {field} {e}"))?
+                {
+                    if !rule.can_fill(name) {
+                        return Err(format!(
+                            "recommendations.toml: {code}: '{{{name}}}' is unknown or needs a condition this rule doesn't have"
+                        ));
+                    }
                 }
             }
             if rule.breach.is_none() && (rule.breach_data.is_some() || rule.breach_when.is_some()) {
@@ -289,6 +300,10 @@ impl RuleSet {
                 action: rule.action,
                 code: rule.code.clone(),
                 say: render(&rule.say, a, found.breach, rule.idle_months),
+                short: rule
+                    .short
+                    .as_ref()
+                    .map(|t| render(t, a, found.breach, rule.idle_months)),
                 advice: rule.advice.clone(),
             })
         })
@@ -960,6 +975,14 @@ mod tests {
                 "code = \"X1\"\naction = \"keep\"\nadvice = [\"enable_2fa\", \"enable_2fa\"]\nsay = \"a\"",
             ),
             ("empty say", "code = \"X1\"\naction = \"keep\"\nsay = \"\""),
+            (
+                "long short",
+                "code = \"X1\"\naction = \"keep\"\nsay = \"a\"\nshort = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            ),
+            (
+                "short placeholder",
+                "code = \"X1\"\naction = \"keep\"\nsay = \"a\"\nshort = \"{label}\"",
+            ),
             (
                 "duplicate code",
                 "code = \"OK\"\naction = \"keep\"\nsay = \"a\"",

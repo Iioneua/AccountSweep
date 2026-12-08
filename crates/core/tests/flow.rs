@@ -115,10 +115,11 @@ fn full_basic_sweep_follows_the_state_machine() {
     assert_eq!(command, &["accountsweep", "breaches", "--agent"]);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
 
+    // Then the review: what was found, and the numbered list.
     let i = flow::next(&store).expect("next");
     assert_valid_instruction(&i);
-    assert_eq!(i.phase, Phase::Report);
-    assert!(matches!(i.step, Step::Done { .. }));
+    assert_eq!(i.phase, Phase::Review);
+    assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
     let say = i.say();
     assert!(say.contains("Found 18 items"), "summary: {say}");
     assert!(
@@ -289,20 +290,201 @@ fn every_fixture_item_gets_a_recommendation() {
     }
 }
 
-#[test]
-fn summary_counts_the_suggestions() {
-    let (_home, store) = swept("suggest");
+/// Noon on the day the fixture expectations were written, plus `hours`.
+fn at(hours: i64) -> OffsetDateTime {
+    time::macros::datetime!(2026-12-08 12:00 UTC) + Duration::hours(hours)
+}
+
+/// The fixture sweep, breach-checked, waiting at the review.
+fn reviewing(name: &str) -> (TempHome, Store) {
+    let (home, store) = swept(name);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
-    let i = flow::next(&store).expect("next");
+    (home, store)
+}
+
+/// The review instruction's text and the list token from its `answer_with`.
+fn review_page(store: &Store, now: OffsetDateTime) -> (String, String) {
+    let i = flow::next_at(store, now).expect("next");
     assert_valid_instruction(&i);
-    let say = i.say();
-    // The breach rules don't depend on today's date; the others do.
+    assert_eq!(i.phase, Phase::Review, "{i:?}");
+    let Step::AskUser {
+        key: "review",
+        input: flow::InputKind::Text,
+        answer_with,
+        say,
+        ..
+    } = &i.step
+    else {
+        panic!("expected the review: {i:?}")
+    };
+    assert_eq!(answer_with[..3], ["accountsweep", "approve", "--list"]);
+    assert_eq!(answer_with.len(), 5);
+    assert_eq!(answer_with[4], "--chat");
+    let line = serde_json::to_string(&i).expect("serializes");
+    assert!(line.len() < AGENT_OUTPUT_LIMIT, "{} bytes", line.len());
+    assert!(say.chars().count() <= flow::MAX_SAY_CHARS);
+    (say.clone(), answer_with[3].clone())
+}
+
+#[test]
+fn review_lists_items_most_urgent_first_and_pages_through_them() {
+    let (_home, store) = reviewing("review-pages");
+    let (say, token) = review_page(&store, at(0));
+    assert!(say.starts_with("Found 18 items"), "{say}");
     assert!(
-        say.contains("Suggested: log out of 1 and change its password, revoke "),
+        say.contains("2 of the 9 sites checked had a known breach"),
         "{say}"
     );
-    assert!(say.contains("Ask me why for any item."), "{say}");
-    assert!(!say.contains("later version"), "{say}");
+    let lines: Vec<&str> = say.lines().collect();
+    assert_eq!(
+        lines[1..5],
+        [
+            "1. Example Shop — log out, breach with passwords, 2025-01-15",
+            "2. Example Notes (app) — revoke, no sign of use in 12 months",
+            "3. Example Planner (app) — revoke, no sign of use in 12 months",
+            "4. Example Game — review, no email since 2020-01-11",
+        ],
+        "{say}"
+    );
+    assert!(say.contains("\"suggested\""), "{say}");
+
+    // Follow "more" until the list wraps round to item 1.
+    let mut seen: Vec<String> = Vec::new();
+    let mut say = say;
+    for _ in 0..5 {
+        seen.extend(
+            say.lines()
+                .filter(|l| {
+                    l.split_once(". ")
+                        .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+                })
+                .map(String::from),
+        );
+        if !say.contains("\"more\"") {
+            break;
+        }
+        let outcome = flow::approve_chat(&store, &token, "more", at(0)).expect("more");
+        if outcome == (flow::ChatOutcome::Page { from: 1 }) {
+            break;
+        }
+        say = review_page(&store, at(0)).0;
+        assert!(say.starts_with("More of my suggestions ("), "{say}");
+    }
+    let numbers: Vec<u32> = seen
+        .iter()
+        .map(|l| {
+            l.split_once(". ")
+                .expect("numbered")
+                .0
+                .parse()
+                .expect("number")
+        })
+        .collect();
+    assert_eq!(numbers, (1..=18).collect::<Vec<u32>>(), "{seen:?}");
+    assert!(
+        seen.contains(&"18. Exampledigest (newsletter) — keep".to_string()),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
+    let (_home, store) = reviewing("review-approve");
+    let (_, token) = review_page(&store, at(0));
+
+    let outcome =
+        flow::approve_chat(&store, &token, "1 logout, 3 revoke, 5 delete", at(0)).expect("reads");
+    assert!(
+        matches!(outcome, flow::ChatOutcome::Selected { items: 3, .. }),
+        "{outcome:?}"
+    );
+
+    // The read-back, asked as a yes/no question.
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Approve);
+    assert!(matches!(
+        i.step,
+        Step::AskUser {
+            key: "approve_confirm",
+            input: flow::InputKind::YesNo,
+            ..
+        }
+    ));
+    assert!(
+        i.say().starts_with("Your plan: 1) log out of Example Shop everywhere and change its password; 2) revoke Example Planner's access to your Google account; 3) delete your Forum account (you finish this step yourself)."),
+        "{}",
+        i.say()
+    );
+
+    // No: nothing is approved, and the list comes back.
+    flow::confirm(&store, "no", at(0)).expect("no");
+    review_page(&store, at(0));
+    assert!(store.choices("approved").expect("read").is_empty());
+
+    // Yes: approved, and the sweep ends with what was approved.
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    let actions: Vec<&str> = approved.iter().map(|c| c.action.as_str()).collect();
+    assert_eq!(actions, ["logout", "revoke", "revoke"]);
+    let i = flow::next_at(&store, at(2)).expect("next");
+    assert_valid_instruction(&i);
+    assert!(matches!(i.step, Step::Done { .. }));
+    assert!(
+        i.say().contains("You approved: log out of 1, revoke 2."),
+        "{}",
+        i.say()
+    );
+
+    // Nothing left to confirm.
+    let err = flow::confirm(&store, "yes", at(2)).expect_err("nothing pending");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+
+    // Approvals expire after 24 hours: the review comes back.
+    review_page(&store, at(26));
+}
+
+#[test]
+fn none_closes_the_review_and_reset_opens_it_again() {
+    let (_home, store) = reviewing("review-none");
+    let (_, token) = review_page(&store, at(0));
+    assert_eq!(
+        flow::approve_chat(&store, &token, "none", at(0)).expect("reads"),
+        flow::ChatOutcome::Nothing
+    );
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(matches!(i.step, Step::Done { .. }));
+    assert!(
+        i.say().contains("You chose not to change anything."),
+        "{}",
+        i.say()
+    );
+
+    flow::reset_review(&store).expect("reset");
+    review_page(&store, at(0));
+}
+
+#[test]
+fn replies_are_read_only_against_the_list_the_user_saw() {
+    let (_home, store) = reviewing("review-token");
+    let (_, token) = review_page(&store, at(0));
+
+    let err = flow::approve_chat(&store, "000000000000", "1 logout", at(0)).expect_err("stale");
+    assert_eq!(err.code(), ErrorCode::ListChanged);
+
+    // Years later the suggestions differ, so the numbering may too.
+    let err = flow::approve_chat(&store, &token, "1 logout", at(24 * 365 * 3)).expect_err("stale");
+    assert_eq!(err.code(), ErrorCode::ListChanged);
+
+    // Unclear replies are refused, and nothing is stored.
+    let err = flow::approve_chat(&store, &token, "1 unsubscribe", at(0)).expect_err("unclear");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+    assert!(store.choices("pending").expect("read").is_empty());
+
+    // The review isn't answered through `answer`.
+    let err = flow::answer(&store, "review", "1 logout").expect_err("wrong command");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
 }
 
 #[test]
@@ -380,7 +562,7 @@ fn without_any_catalog_a_failed_download_can_be_skipped() {
     ));
     flow::skip(&store, "breaches").expect("skip");
     let i = flow::next(&store).expect("next");
-    assert!(matches!(i.step, Step::Done { .. }));
+    assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
     assert!(
         i.say().contains("The breach check was skipped."),
         "{}",
@@ -394,7 +576,7 @@ fn new_items_after_a_check_are_checked_again() {
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
     assert!(matches!(
         flow::next(&store).expect("next").step,
-        Step::Done { .. }
+        Step::AskUser { key: "review", .. }
     ));
 
     // The check has to be strictly older than the new item to be redone.

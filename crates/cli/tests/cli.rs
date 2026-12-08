@@ -160,6 +160,16 @@ impl AgentSession {
         (value, size)
     }
 
+    /// Run an agent-mode command that must fail; returns its envelope.
+    fn refused(&self, args: &[&str]) -> Value {
+        let home = self.home.arg();
+        let mut full = vec!["--agent", "--home", &home];
+        full.extend_from_slice(args);
+        let out = run(&full);
+        assert!(!out.status.success(), "`{}` succeeded", args.join(" "));
+        single_line(&out, "envelope.v1")
+    }
+
     fn assert_within(&self, budget: usize, what: &str) {
         assert!(
             self.bytes <= budget,
@@ -226,12 +236,45 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(report["data"]["breached"], 2);
     s.assert_within(DISCOVERY_BUDGET_BYTES, "discovery");
 
+    // The review: a numbered list; the user's reply goes to `answer_with`
+    // word for word.
     let i = s.call(&["next"], None);
-    assert_eq!(i["do"], "done");
+    assert_eq!(i["do"], "ask_user");
+    assert_eq!(i["phase"], "review");
+    assert_eq!(i["input"], "text");
     let say = i["say"].as_str().expect("say");
     assert!(say.contains("Found 18 items"), "{say}");
     assert!(say.contains("2 of the 9 sites checked"), "{say}");
-    assert!(say.contains("Suggested: log out of 1"), "{say}");
+    assert!(say.contains("\n1. Example Shop — log out"), "{say}");
+    let mut reply: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    reply.push("1 logout, 4 delete".into());
+    let args: Vec<&str> = reply[1..].iter().map(String::as_str).collect();
+    let chosen = s.call(&args, None);
+    assert_eq!(chosen["data"]["result"], "selected", "{chosen}");
+    assert_eq!(chosen["data"]["items"], 2, "{chosen}");
+
+    // The read-back, and the user's explicit yes.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "approve");
+    assert_eq!(i["key"], "approve_confirm");
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.starts_with("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your "),
+        "{say}"
+    );
+    assert!(say.contains("(you finish this step yourself)"), "{say}");
+    let mut confirm: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    confirm.push("yes".into());
+    let args: Vec<&str> = confirm[1..].iter().map(String::as_str).collect();
+    assert_eq!(s.call(&args, None)["ok"], true);
+
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "done");
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.contains("You approved: log out of 1, delete 1."),
+        "{say}"
+    );
     s.assert_within(SWEEP_BUDGET_BYTES, "the whole sweep");
 
     // The user asking for the list afterwards isn't part of the sweep.
@@ -438,4 +481,64 @@ fn errors_in_human_mode_go_to_stderr_only() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown schema"));
+}
+
+#[test]
+fn review_pages_refuses_stale_lists_and_resets() {
+    let mut s = AgentSession::new("review");
+    s.call(&["answer", "consent", "yes"], None);
+    s.call(&["answer", "sources", "gmail"], None);
+    let items: Vec<String> = (1..=30)
+        .map(|n| {
+            format!(
+                r#"{{"message_id":"<r{n}@site{n:02}.example>","from":"Example Site {n:02} <hi@site{n:02}.example>"}}"#
+            )
+        })
+        .collect();
+    let batch = format!(
+        r#"{{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{}]}}"#,
+        items.join(",")
+    );
+    s.call(&["ingest", "--kind", "gmail_headers"], Some(&batch));
+    s.call(&["skip", "gmail"], None);
+    s.call(&["skip", "breaches"], None);
+
+    // 30 items don't fit on one page; "more" shows the rest.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["key"], "review");
+    let say = i["say"].as_str().expect("say");
+    assert!(say.contains("\"more\""), "{say}");
+    let shown = say.lines().filter(|l| l.contains(" — ")).count();
+    assert!((1..30).contains(&shown), "{say}");
+    let answer_with: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
+    let mut more: Vec<&str> = answer_with[1..].iter().map(String::as_str).collect();
+    more.push("more");
+    let page = s.call(&more, None);
+    assert_eq!(page["data"]["result"], "page");
+    assert_eq!(page["data"]["from"], shown + 1);
+    let i = s.call(&["next"], None);
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.starts_with(&format!("More of my suggestions ({}-", shown + 1)),
+        "{say}"
+    );
+
+    // A reply to another list is refused.
+    let stale = s.refused(&["approve", "--list", "000000000000", "--chat", "1 delete"]);
+    assert_eq!(stale["error"]["code"], "LIST_CHANGED");
+
+    // A reply starting with "-" reaches the parser (not the option parser),
+    // which refuses it; then a reset: the review starts over from item 1.
+    let mut pick: Vec<&str> = answer_with[1..].iter().map(String::as_str).collect();
+    pick.push("-1 delete");
+    assert_eq!(s.refused(&pick)["error"]["code"], "INVALID_ANSWER");
+    assert_eq!(s.call(&["approve", "--reset"], None)["ok"], true);
+    let i = s.call(&["next"], None);
+    assert!(
+        i["say"]
+            .as_str()
+            .expect("say")
+            .contains("most urgent first (1-"),
+        "{i}"
+    );
 }

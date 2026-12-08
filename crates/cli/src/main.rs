@@ -91,6 +91,25 @@ enum Command {
         /// Item id (from `list`).
         id: String,
     },
+    /// Choose what to do from the review list, in your own words
+    /// ("1 logout, 5 6 revoke"). You confirm the read-back before anything
+    /// is approved.
+    Approve {
+        /// Your reply to the review list, word for word.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            requires = "list",
+            conflicts_with = "reset"
+        )]
+        chat: Option<String>,
+        /// The list the reply is about (given with the review list).
+        #[arg(long, value_name = "TOKEN")]
+        list: Option<String>,
+        /// Forget every choice and show the review again.
+        #[arg(long)]
+        reset: bool,
+    },
     /// Show your Basic-mode consent, or reset it.
     Consent {
         /// Forget your answer; the tool will ask again before anything is read.
@@ -139,6 +158,7 @@ impl Command {
             Command::List { .. } => "list",
             Command::Show { .. } => "show",
             Command::Explain { .. } => "explain",
+            Command::Approve { .. } => "approve",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -404,6 +424,50 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                     code: &r.code,
                     say: &r.say,
                     advice: &r.advice,
+                },
+            )
+        }
+        Command::Approve { chat, list, reset } => {
+            let store = open_store(cli)?;
+            if *reset {
+                flow::reset_review(&store)?;
+                return Output::same(
+                    "Every choice was forgotten. Run `accountsweep next` to see the review list again.",
+                    &Recorded {
+                        recorded: "reset",
+                        next: "accountsweep next --agent",
+                    },
+                );
+            }
+            let (Some(chat), Some(list)) = (chat, list) else {
+                return Err(Error::coded(
+                    ErrorCode::Usage,
+                    "give the reply with --chat \"<reply>\" and the list it answers with --list <token> (both come with the review list from `accountsweep next`), or use --reset",
+                ));
+            };
+            let outcome = flow::approve_chat(&store, list, chat, time::OffsetDateTime::now_utc())?;
+            let human = match &outcome {
+                flow::ChatOutcome::Page { from } => {
+                    format!("Run `accountsweep next` to see the list from item {from}.")
+                }
+                flow::ChatOutcome::Nothing => {
+                    "Nothing will change. Run `accountsweep next` for the summary.".to_string()
+                }
+                flow::ChatOutcome::Selected { read_back, .. } => format!(
+                    "{read_back}\nTo approve, run `accountsweep answer approve_confirm yes` (or `no` to choose again)."
+                ),
+            };
+            #[derive(Serialize)]
+            struct Chosen<'a> {
+                #[serde(flatten)]
+                outcome: &'a flow::ChatOutcome,
+                next: &'a str,
+            }
+            Output::same(
+                human,
+                &Chosen {
+                    outcome: &outcome,
+                    next: "accountsweep next --agent",
                 },
             )
         }
@@ -701,6 +765,15 @@ fn breach_line(b: &Breach) -> String {
 
 fn human_instruction(i: &Instruction) -> String {
     match &i.step {
+        Step::AskUser {
+            input: flow::InputKind::Text,
+            say,
+            answer_with,
+            ..
+        } => format!(
+            "{say}\n\nAnswer with: {} \"<your reply>\"",
+            answer_with.join(" ")
+        ),
         Step::AskUser {
             key,
             input,

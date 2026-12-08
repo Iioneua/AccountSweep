@@ -11,6 +11,8 @@
 #   action       keep, logout, revoke or review
 #   advice       optional extra steps: change_password, enable_2fa
 #   say          the reason shown to the user (at most 400 characters).
+#   short        optional: the reason in a few words, for the numbered
+#                review list (at most 60 characters). Same placeholders.
 #                Placeholders:
 #                  {site}         the item's name
 #                  {first_seen}   date of the first email found from it
@@ -42,6 +44,7 @@
 
 [[rule]]
 code = "BREACH_EMAIL_PW"
+short = "your email in a breach with passwords, {breach_date}"
 action = "logout"
 advice = ["change_password", "enable_2fa"]
 breach = "email"
@@ -50,6 +53,7 @@ say = "Your email address is in the {breach} breach ({breach_date}), which expos
 
 [[rule]]
 code = "BREACH_DOMAIN_PW"
+short = "breach with passwords, {breach_date}"
 action = "logout"
 advice = ["change_password", "enable_2fa"]
 breach = "domain"
@@ -59,6 +63,7 @@ say = "The {breach} breach ({breach_date}) exposed {data}, and your first email 
 
 [[rule]]
 code = "BREACH_DOMAIN_PW_EARLIER"
+short = "breach with passwords, {breach_date}, maybe before you"
 action = "review"
 advice = ["change_password"]
 breach = "domain"
@@ -68,12 +73,14 @@ say = "The {breach} breach ({breach_date}) exposed {data}. The first email I fou
 
 [[rule]]
 code = "BREACH_DOMAIN"
+short = "breach without passwords, {breach_date}"
 action = "keep"
 breach = "domain"
 say = "The {breach} breach ({breach_date}) exposed {data}, but no passwords. Nothing to change; be wary of emails that claim to come from {site}."
 
 [[rule]]
 code = "APP_STALE"
+short = "no sign of use in {months} months"
 action = "revoke"
 types = ["third_party_app"]
 named = true
@@ -82,6 +89,7 @@ say = "{label} can still use part of your {provider} account, and I found no sig
 
 [[rule]]
 code = "PROVIDER_ALERTS"
+short = "alerts that name no app"
 action = "review"
 types = ["third_party_app"]
 named = false
@@ -89,12 +97,14 @@ say = "{provider} sent security alerts that don't name the app. Open your {provi
 
 [[rule]]
 code = "SIGNIN_ALERT"
+short = "sign-in on {last_seen}"
 action = "review"
 types = ["sign_in"]
 say = "{provider} reported a sign-in ({site}) on {last_seen}. If it wasn't you, sign that device out in your {provider} account and change your password."
 
 [[rule]]
 code = "DORMANT"
+short = "no email since {last_seen}"
 action = "review"
 types = ["account", "subscription"]
 idle_months = 36

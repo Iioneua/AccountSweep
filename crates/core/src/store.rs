@@ -24,7 +24,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -111,6 +111,23 @@ CREATE TABLE meta (
 ) STRICT;
 ";
 
+/// The user's choices from the review: one row per item to act on, bound to
+/// the item's domain at the time (an item whose domain changed is no longer
+/// approved). `pending` rows wait for the user's explicit yes to the
+/// read-back; `approved` rows have it.
+const MIGRATION_5: &str = "
+CREATE TABLE approvals (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'approved')),
+    action      TEXT NOT NULL CHECK (action IN ('logout', 'revoke', 'delete')),
+    domain      TEXT,
+    position    INTEGER NOT NULL,
+    selected_at TEXT NOT NULL,
+    approved_at TEXT,
+    PRIMARY KEY (account_id, status)
+) STRICT;
+";
+
 /// `meta` key: when the breach catalog was downloaded (RFC 3339).
 const CATALOG_FETCHED_AT: &str = "hibp_catalog_fetched_at";
 /// `meta` key: when items were last matched against the catalog.
@@ -127,6 +144,19 @@ pub struct BreachCounts {
     pub not_checked: u32,
     /// Checked sites with at least one known breach.
     pub breached: u32,
+}
+
+/// One stored choice from the review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChoice {
+    /// The item.
+    pub account_id: String,
+    /// `logout`, `revoke` or `delete`.
+    pub action: String,
+    /// When it was chosen (RFC 3339).
+    pub selected_at: String,
+    /// When the user confirmed it (RFC 3339), for approved rows.
+    pub approved_at: Option<String>,
 }
 
 /// What is known about one search that ran.
@@ -249,6 +279,7 @@ impl Store {
             (2, MIGRATION_2),
             (3, MIGRATION_3),
             (4, MIGRATION_4),
+            (5, MIGRATION_5),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -257,7 +288,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 4, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 5, "add the new migration above");
         Ok(())
     }
 
@@ -498,6 +529,89 @@ impl Store {
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// A small state value.
+    pub fn meta_value(&self, key: &str) -> Result<Option<String>> {
+        self.meta(key)
+    }
+
+    /// Set (or, with `None`, remove) a small state value.
+    pub fn set_meta_value(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => {
+                let tx = self.conn.unchecked_transaction()?;
+                set_meta(&tx, key, v)?;
+                tx.commit()?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM meta WHERE key = ?1", [key])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the pending selection (waiting for the user's yes) with
+    /// `choices`, in the order given, each bound to the item's current domain.
+    pub fn set_pending_selection(&self, choices: &[(String, &str)], now: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM approvals WHERE status = 'pending'", [])?;
+        for (position, (id, action)) in choices.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO approvals (account_id, status, action, domain, position, selected_at)
+                 SELECT id, 'pending', ?2, domain, ?3, ?4 FROM accounts WHERE id = ?1",
+                params![id, action, i64::try_from(position).unwrap_or(i64::MAX), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The user said yes to the read-back: the pending selection replaces
+    /// any earlier approvals. Returns how many items were approved.
+    pub fn approve_pending(&self, now: &str) -> Result<u32> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM approvals WHERE status = 'approved'", [])?;
+        let n = tx.execute(
+            "UPDATE approvals SET status = 'approved', approved_at = ?1 WHERE status = 'pending'",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Forget choices: the pending selection only, or everything.
+    pub fn clear_approvals(&self, pending_only: bool) -> Result<()> {
+        if pending_only {
+            self.conn
+                .execute("DELETE FROM approvals WHERE status = 'pending'", [])?;
+        } else {
+            self.conn.execute("DELETE FROM approvals", [])?;
+        }
+        Ok(())
+    }
+
+    /// Stored choices with one status (`pending` or `approved`), in the
+    /// order chosen. Rows whose item's domain changed since are left out.
+    pub fn choices(&self, status: &str) -> Result<Vec<StoredChoice>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ap.account_id, ap.action, ap.selected_at, ap.approved_at
+             FROM approvals ap JOIN accounts a ON a.id = ap.account_id
+             WHERE ap.status = ?1 AND ap.domain IS a.domain
+             ORDER BY ap.position",
+        )?;
+        let rows = stmt
+            .query_map([status], |r| {
+                Ok(StoredChoice {
+                    account_id: r.get(0)?,
+                    action: r.get(1)?,
+                    selected_at: r.get(2)?,
+                    approved_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// When the breach catalog was downloaded (RFC 3339), if ever.
