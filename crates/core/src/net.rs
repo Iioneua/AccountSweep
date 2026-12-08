@@ -105,7 +105,11 @@ impl Fetch for Https {
             .map_err(|e| network_error(format!("could not reach {host}: {e}")))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(network_error(format!("{host} answered {status}")));
+            return Err(Error::HttpStatus {
+                host,
+                status: status.as_u16(),
+                reason: status.canonical_reason().unwrap_or("error").to_string(),
+            });
         }
         let mut body = Vec::new();
         response

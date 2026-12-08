@@ -16,6 +16,16 @@ pub enum Error {
         /// Explanation. Never contains secrets or the user's personal data.
         message: String,
     },
+    /// A web service answered with an error status (code `NETWORK`).
+    #[error("{host} answered {status} {reason}")]
+    HttpStatus {
+        /// The host that answered.
+        host: String,
+        /// HTTP status code, e.g. 429.
+        status: u16,
+        /// Its reason phrase, e.g. "Too Many Requests".
+        reason: String,
+    },
     /// SQLite failure.
     #[error("local database error: {0}")]
     Storage(#[from] rusqlite::Error),
@@ -37,6 +47,7 @@ impl Error {
     pub fn code(&self) -> ErrorCode {
         match self {
             Error::Coded { code, .. } => *code,
+            Error::HttpStatus { .. } => ErrorCode::Network,
             Error::Storage(_) => ErrorCode::Storage,
             Error::Io(_) => ErrorCode::Internal,
         }
