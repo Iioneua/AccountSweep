@@ -173,7 +173,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
 | **verify** | For revokes on pages that can be re-read: `browser_read` 🤖 again → the tool diffs and marks `done_verified`. Otherwise `done_user_confirmed` |
-| **report** | Tool writes `report.html` locally + a short `say` summary: done, failed, handed to you, next steps (change passwords at breached sites, enable 2FA) |
+| **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan, next steps (change passwords at breached sites, 2FA, do the plan yourself until M3; from M3 also what was done, failed and handed to you), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
 
 The state is stored in SQLite, so the sweep can be stopped and resumed at any time (`accountsweep next` continues where it left off).
 
@@ -200,7 +200,7 @@ accountsweep review                          # [Advanced] TUI (local web page `-
 accountsweep approve --list <token> --chat "<reply>"   # Basic: read the reply to the review list; a read-back to confirm follows
 accountsweep approve --reset                 # forget every choice; the review list comes back
 accountsweep mark <item> <result> [--note]
-accountsweep report [--format table|md|html|json] [--out]
+accountsweep report [--format html|md|json] [--out FILE]   # html saved in the data folder; md/json print in human mode; machine modes only ever save
 accountsweep log
 accountsweep recipes list|show|validate
 accountsweep purge                           # delete DB, config, keychain entries

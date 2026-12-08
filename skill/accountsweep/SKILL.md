@@ -55,6 +55,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
   )" --agent
   ```
   In PowerShell: `accountsweep approve --list 6a8f95b1905c --chat @'` (newline) the reply (newline) `'@ --agent`. Copy the `--list` token from `answer_with`.
+- **Don't open the report file.** It holds the user's whole account list. Give the user its path from the tool's output and let them open it.
 - **Don't repeat email subjects or senders back to the user** unless they ask. For results, use the tool's summary or `accountsweep list --agent`.
 - **Never claim the user is "safe".** A clean result only means nothing was found in the sources checked.
 - **Stay in Basic mode.** Don't push setup, keys or extra steps on the user.
@@ -64,6 +65,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 - Relay the tool's `say` text without adding facts.
 - "What did you find?" → `accountsweep list --agent`. If the result has `next_page`, run it to get the next page, until there is none. "Tell me about X" → `accountsweep show <id> --agent`.
 - "Why?" or "What should I do with X?" → `accountsweep explain <id> --agent` (the id comes from `list`). Relay `data.say` as the reason. It's a suggestion: the user decides, and nothing is done without their approval.
+- "Make me a report" → `accountsweep report --agent`, then give the user `data.path` (a web page on this computer).
 - "I want to change my choices" → `accountsweep approve --reset --agent`, then continue the loop (the list comes back).
 - "Delete my data" → `accountsweep purge --yes --agent` (only when the user asks).
 - "Stop sharing my email with you" → stop, and run `accountsweep consent --reset --agent`.
