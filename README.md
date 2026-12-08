@@ -2,7 +2,7 @@
 
 > Find the accounts tied to your email, check whether those sites were hit by public data breaches, then **choose** what to log out of or revoke. Your AI agent does the legwork; you make every decision.
 
-**Status:** pre-alpha. The design is set ([SPEC.md](SPEC.md)); the code is being written. Nothing is usable yet.
+**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches (and, if you want, recent breach news), suggests what to do, lets you choose in chat with a read-back, and saves a report on your computer. Acting on your choices (log-outs, revokes in your browser) comes next, in M3. The design is in [SPEC.md](SPEC.md).
 
 ---
 
@@ -10,7 +10,7 @@
 
 AccountSweep has two parts:
 
-- **A local tool** (`accountsweep`, one Rust binary). It does all the work that code can do on its own: grouping your accounts, matching them against breach data, ranking news, recommending actions, tracking what you approved and keeping an audit log. It runs on your machine and keeps its data in an encrypted local database.
+- **A local tool** (`accountsweep`, one Rust binary). It does all the work that code can do on its own: grouping your accounts, matching them against breach data, ranking news, recommending actions, tracking what you approved and keeping an audit log. It runs on your machine and keeps its data in a local database in your user folder (encrypted in the Advanced build).
 - **An agent skill** (`skill/`). It teaches an AI agent, starting with Claude Code, to drive the tool and to do the few things code can't: talk with you, search your Gmail through its connector, read your account pages in your browser, and click through the log-outs and revokes you approved.
 
 The tool leads the workflow and tells the agent one step at a time what to do. So the agent spends few tokens, and the process is the same on every run.
@@ -37,7 +37,9 @@ The agent installs the tool, checks the release checksum, and walks you through 
 4. You get a short numbered list in chat with a recommendation and a reason for each item. Reply with what you want, e.g. `3 logout, 7 revoke`.
 5. The tool reads your choices back. Nothing happens until you say **yes**.
 6. The agent does each approved item in a browser window you can watch. It stops and hands over at any sign-in, 2FA, CAPTCHA, payment page, or final "delete account" click.
-7. You get a report: what was done (and verified), what failed, and what's left for you (e.g. change your password at a breached site).
+7. You get a report, saved as a web page on your computer: what was found, your plan, what was done (and verified), what failed, and what's left for you (e.g. change your password at a breached site).
+
+**Today** steps 1, 3, 4, 5 and the report work. Reading your account pages and acting in your browser (steps 2 and 6) come with M3; until then you carry out your plan yourself, and the report lists it.
 
 No API keys, no OAuth setup, no terminal needed.
 
@@ -75,15 +77,14 @@ These need an API key, a setup procedure or a few manual steps, so they're off u
 
 ```bash
 accountsweep next                  # what to do now (the agent uses: next --agent)
-accountsweep list --breached --data-class Passwords --sort breach_date
+accountsweep list                  # everything found, with the suggested action
 accountsweep show <id>             # one account in detail
-accountsweep review                # terminal review + approval (Advanced)
-accountsweep report --format html  # local report
-accountsweep log --verify          # audit log, with tamper check
-accountsweep purge                 # delete all local data and stored keys
+accountsweep explain <id>          # why AccountSweep suggests what it does
+accountsweep report                # save a report as a web page on this computer
+accountsweep purge --yes           # delete all local data
 ```
 
-The full command list is in [SPEC.md §7](SPEC.md).
+Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`) and `review`, the terminal review (Advanced, M5), and `log --verify`, the audit log with tamper check (M3). The full command list is in [SPEC.md §7](SPEC.md).
 
 ## Site recipes
 
@@ -104,6 +105,11 @@ stop_if = ["sign_in", "two_factor", "captcha"]
 
 Recipes must contain no secrets and must use HTTPS links to the site itself. Check them with `accountsweep recipes validate`.
 
+## Data sources
+
+- **Breaches:** [Have I Been Pwned](https://haveibeenpwned.com)'s public list of breached sites, licensed CC BY 4.0. The tool downloads the whole list (at most once a day) and matches it on your computer; nothing about you is sent.
+- **News (optional):** [The GDELT Project](https://www.gdeltproject.org)'s news index, searched for the last 3 months. Only the names of the sites found are sent, and only after you agree.
+
 ## Limitations
 
 - Google and Microsoft offer no public API for personal accounts to revoke other apps' access or sign out devices. The agent does it in your browser instead.
@@ -116,7 +122,7 @@ Recipes must contain no secrets and must use HTTPS links to the site itself. Che
 
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
-- [ ] **M2:** breach + news checks, recommendations, chat review and approval, report
+- [x] **M2:** breach + news checks, recommendations, chat review and approval, report
 - [ ] **M3:** recipes, browser actions, verification, audit log (**Basic complete**)
 - [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters

@@ -1,6 +1,6 @@
 # AccountSweep — Specification v0.1 (rev 5: code-first, Basic/Advanced, security sweet spot)
 
-**Status:** approved direction, M0 starting. Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
+**Status:** approved direction; M0–M2 built (M2 in review, 2026-12-08). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
 **Date:** 2026-11-21
 **Sources:** the original project brief (kept privately), `README.md`, interview rounds 1–5, design direction of 2026-11-21 (see `DECISIONS.md`)
 

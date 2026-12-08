@@ -1,0 +1,9 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "enrich",
+  "do": "ask_user",
+  "key": "news",
+  "input": "yes_no",
+  "say": "I can also look for recent news (the last 3 months) about security incidents at the 9 sites I found, which can catch breaches not yet in Have I Been Pwned's list. This sends the names of those sites (nothing else about you) from this computer to GDELT, a public news index. It takes about 45 seconds. Should I?",
+  "answer_with": ["accountsweep", "answer", "news"]
+}
