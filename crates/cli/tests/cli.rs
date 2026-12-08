@@ -321,11 +321,32 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let args: Vec<&str> = confirm[1..].iter().map(String::as_str).collect();
     assert_eq!(s.call(&args, None)["ok"], true);
 
+    // The report: saved as a web page in the data folder. The agent gets
+    // its path and counts, never the account list.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "run");
+    assert_eq!(i["phase"], "report");
+    let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+    assert_eq!(command, ["accountsweep", "report", "--agent"]);
+    let saved = s.call(&["report"], None);
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["plan"], "approved", "{saved}");
+    assert_eq!(saved["data"]["items"], 18, "{saved}");
+    assert!(!saved.to_string().contains("Example Shop"), "{saved}");
+    let path = PathBuf::from(saved["data"]["path"].as_str().expect("path"));
+    assert_eq!(path, s.home.0.join("report.html"));
+    let page = fs::read_to_string(&path).expect("report saved");
+    assert!(page.contains("Example Shop") && !page.contains("<script"));
+
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
     let say = i["say"].as_str().expect("say");
     assert!(
         say.contains("You approved: log out of 1, delete 1."),
+        "{say}"
+    );
+    assert!(
+        say.contains("Your report is saved on this computer: "),
         "{say}"
     );
     s.assert_within(SWEEP_BUDGET_BYTES, "the whole sweep");
@@ -614,4 +635,56 @@ fn review_pages_refuses_stale_lists_and_resets() {
             .contains("most urgent first (1-"),
         "{i}"
     );
+}
+
+#[test]
+fn report_formats_go_to_files_or_the_terminal_never_to_the_agent() {
+    let home = TempHome::new("report");
+    let h = home.arg();
+    run(&["--home", &h, "answer", "consent", "yes"]);
+    run(&["--home", &h, "answer", "sources", "gmail"]);
+    run_with_stdin(
+        &["--home", &h, "ingest", "--kind", "gmail_headers"],
+        Some(&sweep_file("signups")),
+    );
+
+    // People can read Markdown in the terminal; nothing is saved.
+    let out = run(&["--home", &h, "report", "--format", "md"]);
+    assert!(out.status.success());
+    let md = String::from_utf8_lossy(&out.stdout);
+    assert!(md.starts_with("# AccountSweep report"), "{md}");
+    assert!(md.contains("You haven't chosen anything yet."), "{md}");
+    assert!(!home.0.join("report.md").exists());
+
+    // JSON to a chosen file follows report.v1.
+    let file = home.0.join("mine.json");
+    let file_arg = file.to_string_lossy().into_owned();
+    let out = run(&[
+        "--home", &h, "report", "--format", "json", "--out", &file_arg,
+    ]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("keep it private"));
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(&file).expect("saved")).expect("JSON");
+    assert_eq!(doc["schema"], "accountsweep.report.v1");
+    assert_eq!(doc["plan"]["status"], "not_chosen");
+
+    // An agent gets the path, never the content, whatever the format.
+    let out = run(&["--agent", "--home", &h, "report", "--format", "md"]);
+    let env = single_line(&out, "envelope.v1");
+    assert_eq!(env["ok"], true, "{env}");
+    assert!(home.0.join("report.md").exists());
+    assert!(!env.to_string().contains("AccountSweep report"), "{env}");
+
+    let out = run(&["--agent", "--home", &h, "report", "--format", "xml"]);
+    assert!(!out.status.success());
+    assert_eq!(single_line(&out, "envelope.v1")["error"]["code"], "USAGE");
+
+    // `purge` deletes reports in the data folder (not files saved elsewhere).
+    fs::remove_file(&file).expect("removes");
+    run(&["--home", &h, "report"]);
+    assert!(home.0.join("report.html").exists());
+    assert!(run(&["--home", &h, "purge", "--yes"]).status.success());
+    assert!(!home.0.join("report.html").exists());
+    assert!(!home.0.join("report.md").exists());
 }

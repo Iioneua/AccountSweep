@@ -10,10 +10,13 @@ use accountsweep_core::flow::{self, Phase, Step};
 use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
+use accountsweep_core::model::BreachMatch;
 use accountsweep_core::net::Fetch;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use accountsweep_core::recommend;
+use accountsweep_core::report;
+use accountsweep_core::review::UserAction;
 use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
 use accountsweep_core::schemas;
 use accountsweep_core::store::{self, Store};
@@ -404,7 +407,7 @@ fn review_lists_items_most_urgent_first_and_pages_through_them() {
 
 #[test]
 fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
-    let (_home, store) = reviewing("review-approve");
+    let (home, store) = reviewing("review-approve");
     let (_, token) = review_page(&store, at(0));
 
     let outcome =
@@ -443,11 +446,29 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
     let approved = store.choices("approved").expect("read");
     let actions: Vec<&str> = approved.iter().map(|c| c.action.as_str()).collect();
     assert_eq!(actions, ["logout", "revoke", "revoke"]);
+    // Then the report is saved, and the sweep ends with what was approved
+    // and where the report is.
+    let i = flow::next_at(&store, at(2)).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Report);
+    let Step::Run { command, .. } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "report", "--agent"]);
+    let path = save_report(&home, &store, at(2));
     let i = flow::next_at(&store, at(2)).expect("next");
     assert_valid_instruction(&i);
     assert!(matches!(i.step, Step::Done { .. }));
     assert!(
         i.say().contains("You approved: log out of 1, revoke 2."),
+        "{}",
+        i.say()
+    );
+    assert!(
+        i.say().contains(&format!(
+            "Your report is saved on this computer: {}",
+            path.display()
+        )),
         "{}",
         i.say()
     );
@@ -462,12 +483,15 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
 
 #[test]
 fn none_closes_the_review_and_reset_opens_it_again() {
-    let (_home, store) = reviewing("review-none");
+    let (home, store) = reviewing("review-none");
     let (_, token) = review_page(&store, at(0));
     assert_eq!(
         flow::approve_chat(&store, &token, "none", at(0)).expect("reads"),
         flow::ChatOutcome::Nothing
     );
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(matches!(i.step, Step::Run { .. }), "{i:?}");
+    save_report(&home, &store, at(0));
     let i = flow::next_at(&store, at(0)).expect("next");
     assert!(matches!(i.step, Step::Done { .. }));
     assert!(
@@ -799,6 +823,114 @@ fn news_is_only_searched_after_a_yes() {
         !say.contains("security news") && !say.contains("news check"),
         "{say}"
     );
+}
+
+/// Save the report as `accountsweep report` does, at `now`.
+fn save_report(home: &TempHome, store: &Store, now: OffsetDateTime) -> PathBuf {
+    let built = report::build(store, now).expect("builds");
+    let path = report::default_path(home.path(), report::Format::Html);
+    let html = report::render(&built, report::Format::Html).expect("renders");
+    report::save(&path, &html).expect("saves");
+    report::record_saved(store, &path, now).expect("records");
+    path
+}
+
+#[test]
+fn the_report_lists_everything_with_the_plan_and_next_steps() {
+    let (home, store) = reviewing("report");
+    // A sender name written to break a web page.
+    let page = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[{"message_id":"18f0000000000002","from":"\"<img src=x onerror=alert(1)> Deals\" <hi@deals.example>"}]}"#;
+    ingest::ingest(&store, Kind::GmailHeaders, page).expect("ingest");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let (_, token) = review_page(&store, at(0));
+    flow::approve_chat(&store, &token, "1 logout, 3 revoke, 5 delete", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+
+    let r = report::build(&store, at(2)).expect("builds");
+    assert_eq!(r.counts.total, 19);
+    assert_eq!(r.checks.gmail, report::CheckStatus::Done);
+    assert_eq!(r.checks.breaches.status, report::CheckStatus::Done);
+    assert_eq!(
+        (
+            r.checks.breaches.sites_checked,
+            r.checks.breaches.sites_breached
+        ),
+        (10, 2)
+    );
+    assert_eq!(r.checks.news.status, report::CheckStatus::Declined);
+    assert_eq!(r.plan.status, report::PlanStatus::Approved);
+    let steps: Vec<&str> = r.plan.steps.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(
+        steps,
+        [
+            "log out of Example Shop everywhere and change its password",
+            "revoke Example Planner's access to your Google account",
+            "delete your Forum account (you finish this step yourself)",
+        ]
+    );
+    assert_eq!(r.plan.valid_until.as_deref(), Some("2026-12-09T13:00:00Z"));
+    let shop = &r.items[0];
+    assert_eq!(shop.site, "Example Shop");
+    assert_eq!(shop.chosen, Some(UserAction::Logout));
+    assert_eq!(shop.breaches[0].matched_by, BreachMatch::Domain);
+    assert!(
+        r.next_steps[0].starts_with("Change your password at Example Shop"),
+        "{:?}",
+        r.next_steps
+    );
+    assert!(
+        r.next_steps
+            .iter()
+            .any(|s| s.contains("Do the steps in your plan yourself")),
+        "{:?}",
+        r.next_steps
+    );
+    assert_eq!(r.credits, [hibp::ATTRIBUTION]);
+
+    // JSON follows report.v1.
+    let json: Value =
+        serde_json::from_str(&report::render(&r, report::Format::Json).expect("renders"))
+            .expect("JSON");
+    let doc: Value =
+        serde_json::from_str(schemas::get("report.v1").expect("schema").json).expect("schema");
+    let validator = jsonschema::draft202012::new(&doc).expect("compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(&json)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // The page: no script can run, nothing is loaded, every name escaped.
+    let html = report::render(&r, report::Format::Html).expect("renders");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("content=\"default-src 'none'; style-src 'unsafe-inline'"));
+    assert!(html.contains(&report::escape_html(report::DISCLAIMER)));
+    assert!(
+        !html.contains("<script") && !html.contains("<img"),
+        "{html}"
+    );
+    assert!(
+        html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+        "{html}"
+    );
+    assert!(html.contains("Your choice: delete (you finish it)"));
+    assert!(html.contains("doesn&#39;t check whether your email was in it"));
+    let md = report::render(&r, report::Format::Md).expect("renders");
+    assert!(
+        md.contains("## Your plan") && md.contains("\\<img src=x"),
+        "{md}"
+    );
+
+    // Saved in the data folder; `purge` deletes it with the rest.
+    let path = save_report(&home, &store, at(2));
+    assert!(
+        fs::read_to_string(&path)
+            .expect("saved")
+            .contains("Example Shop")
+    );
+    drop(store);
+    store::purge(home.path()).expect("purges");
+    assert!(!path.exists());
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's

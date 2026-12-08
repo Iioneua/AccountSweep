@@ -982,6 +982,21 @@ pub fn purge(home: &Path) -> Result<bool> {
             fs::remove_file(path)?;
         }
     }
+    // Reports saved in the data folder hold the account list too.
+    for format in [
+        crate::report::Format::Html,
+        crate::report::Format::Md,
+        crate::report::Format::Json,
+    ] {
+        let path = crate::report::default_path(home, format);
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        for p in [path, PathBuf::from(tmp)] {
+            if p.exists() {
+                fs::remove_file(p)?;
+            }
+        }
+    }
     // Remove the folder only if nothing else is in it.
     let _ = fs::remove_dir(home);
     Ok(existed)

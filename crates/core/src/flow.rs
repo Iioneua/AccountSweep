@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::model::Account;
 use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::report;
 use crate::review::{
     self, APPROVAL_MAX_AGE, MAX_PAGE_ITEMS, Reply, ReviewList, UserAction, read_back, reply_help,
 };
@@ -433,7 +434,8 @@ fn breach_check_due(store: &Store) -> Result<bool> {
 }
 
 /// Where the review stands.
-enum ReviewState {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewState {
     /// Nothing chosen (or the last choice expired): show the list.
     Open,
     /// A selection waits for the user's yes to the read-back.
@@ -450,7 +452,8 @@ fn fresh(at: Option<&str>, now: OffsetDateTime) -> bool {
         .is_some_and(|t| t <= now && now - t < APPROVAL_MAX_AGE)
 }
 
-fn review_state(store: &Store, now: OffsetDateTime) -> Result<ReviewState> {
+/// Where the review stands at `now` (expired choices don't count).
+pub fn review_state(store: &Store, now: OffsetDateTime) -> Result<ReviewState> {
     let pending: Vec<StoredChoice> = store
         .choices("pending")?
         .into_iter()
@@ -471,6 +474,43 @@ fn review_state(store: &Store, now: OffsetDateTime) -> Result<ReviewState> {
         return Ok(ReviewState::Closed);
     }
     Ok(ReviewState::Open)
+}
+
+/// When the user chose to change nothing (RFC 3339), if they did.
+pub fn review_closed_at(store: &Store) -> Result<Option<String>> {
+    store.meta_value(REVIEW_CLOSED_AT)
+}
+
+const REPORT_SAY: &str =
+    "Saving a report of what was found as a web page on this computer. Nothing is sent.";
+
+/// The `report` run, when the user decided (at `decided`) after the last
+/// report was saved.
+fn report_step(store: &Store, decided: Option<&str>) -> Result<Option<Instruction>> {
+    let decided = decided.and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+    let due = match report::last_saved(store)? {
+        None => true,
+        Some((_, saved)) => decided.is_some_and(|d| d > saved),
+    };
+    Ok(due.then(|| {
+        Instruction::new(
+            Phase::Report,
+            Step::Run {
+                command: cmd(&["report", "--agent"]),
+                say: REPORT_SAY.into(),
+            },
+        )
+    }))
+}
+
+/// " Your report is saved on this computer: <path> ..." (or nothing).
+fn saved_text(store: &Store) -> Result<String> {
+    Ok(match report::last_saved(store)? {
+        Some((path, _)) => format!(
+            " Your report is saved on this computer: {path} (open it in your browser; it lists everything found, your plan and next steps)."
+        ),
+        None => String::new(),
+    })
 }
 
 /// After discovery and the breach check: the review list, the read-back to
@@ -504,25 +544,41 @@ fn review_step(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
                 },
             ))
         }
-        ReviewState::Approved(choices) => Ok(Instruction::new(
-            Phase::Report,
-            Step::Done {
-                say: format!(
-                    "{} {}",
-                    findings_text(store, &s)?,
-                    approved_text(&resolve(&list, &choices))
-                ),
-            },
-        )),
-        ReviewState::Closed => Ok(Instruction::new(
-            Phase::Report,
-            Step::Done {
-                say: format!(
-                    "{} You chose not to change anything. To review the list again, run `accountsweep approve --reset`.",
-                    findings_text(store, &s)?
-                ),
-            },
-        )),
+        ReviewState::Approved(choices) => {
+            let decided = choices
+                .iter()
+                .filter_map(|c| c.approved_at.as_deref())
+                .max_by_key(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+            if let Some(step) = report_step(store, decided)? {
+                return Ok(step);
+            }
+            Ok(Instruction::new(
+                Phase::Report,
+                Step::Done {
+                    say: format!(
+                        "{} {}{}",
+                        findings_text(store, &s)?,
+                        approved_text(&resolve(&list, &choices)),
+                        saved_text(store)?
+                    ),
+                },
+            ))
+        }
+        ReviewState::Closed => {
+            if let Some(step) = report_step(store, review_closed_at(store)?.as_deref())? {
+                return Ok(step);
+            }
+            Ok(Instruction::new(
+                Phase::Report,
+                Step::Done {
+                    say: format!(
+                        "{} You chose not to change anything. To review the list again, run `accountsweep approve --reset`.{}",
+                        findings_text(store, &s)?,
+                        saved_text(store)?
+                    ),
+                },
+            ))
+        }
     }
 }
 

@@ -17,6 +17,7 @@ use accountsweep_core::net::Https;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
 use accountsweep_core::recommend::{self, Action, Advice};
+use accountsweep_core::report;
 use accountsweep_core::store::{self, Store};
 use accountsweep_core::{Error, schemas};
 use clap::{Parser, Subcommand};
@@ -116,6 +117,18 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
+    /// Save a report of what was found, your plan and next steps. By
+    /// default a web page in the data folder (it stays on this computer).
+    Report {
+        /// `html` (default), `md` or `json`. In human mode, `md` and `json`
+        /// print to the terminal unless --out is given.
+        #[arg(long, default_value = "html")]
+        format: String,
+        /// Save to this file instead (it holds your account list: keep it
+        /// private).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Show your Basic-mode consent, or reset it.
     Consent {
         /// Forget your answer; the tool will ask again before anything is read.
@@ -166,6 +179,7 @@ impl Command {
             Command::Show { .. } => "show",
             Command::Explain { .. } => "explain",
             Command::Approve { .. } => "approve",
+            Command::Report { .. } => "report",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -499,6 +513,73 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                     next: "accountsweep next --agent",
                 },
             )
+        }
+        Command::Report { format, out } => {
+            let format = report::Format::parse(format).ok_or_else(|| {
+                Error::coded(
+                    ErrorCode::Usage,
+                    format!("unknown report format '{format}'; use html, md or json"),
+                )
+            })?;
+            let home = home(cli)?;
+            let store = Store::open(&home)?;
+            let now = time::OffsetDateTime::now_utc();
+            let built = report::build(&store, now)?;
+            let content = report::render(&built, format)?;
+            // Machine modes never print the report itself: it holds the
+            // account list, which stays out of the agent's context.
+            let path = match out {
+                Some(path) => Some(path.clone()),
+                None if format == report::Format::Html || mode != Mode::Human => {
+                    Some(report::default_path(&home, format))
+                }
+                None => None,
+            };
+            let Some(path) = path else {
+                return Ok(Output {
+                    human: content,
+                    json: serde_json::Value::Null,
+                    agent: serde_json::Value::Null,
+                });
+            };
+            if path.is_dir() {
+                return Err(Error::coded(
+                    ErrorCode::Usage,
+                    format!("{} is a folder; give a file name", path.display()),
+                ));
+            }
+            report::save(&path, &content)?;
+            report::record_saved(&store, &path, now)?;
+            let in_data_folder = out.is_none();
+            #[derive(Serialize)]
+            struct Saved<'a> {
+                path: String,
+                format: &'a str,
+                items: usize,
+                plan: report::PlanStatus,
+                next_steps: usize,
+                next: &'a str,
+            }
+            let saved = Saved {
+                path: path.display().to_string(),
+                format: format.extension(),
+                items: built.items.len(),
+                plan: built.plan.status,
+                next_steps: built.next_steps.len(),
+                next: "accountsweep next --agent",
+            };
+            let human = if in_data_folder {
+                format!(
+                    "Report saved: {}\nOpen it in your browser. It stays on this computer; `accountsweep purge` deletes it with the rest of your data.",
+                    saved.path
+                )
+            } else {
+                format!(
+                    "Report saved: {}\nIt holds your account list: keep it private, and delete it when you no longer need it.",
+                    saved.path
+                )
+            };
+            Output::same(human, &saved)
         }
         Command::Consent { reset } => {
             let store = open_store(cli)?;
