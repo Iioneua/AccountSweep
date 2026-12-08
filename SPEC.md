@@ -252,14 +252,19 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 
 | Condition | Action | Reason code |
 |---|---|---|
-| Email-level breach with `Passwords` | `logout` + "change password" | `BREACH_EMAIL_PW` |
-| Domain breach with `Passwords`, breach after your first_seen | `logout` + "change password" | `BREACH_DOMAIN_PW` |
-| Third-party app not used in 12 months, or unknown | `revoke` | `APP_STALE` |
-| Unrecognised device/session | `logout` | `SESSION_UNKNOWN` |
-| Account with no activity in 3 years | `review` (consider delete) | `DORMANT` |
+| Email-level breach with `Passwords` ([A] per-email check) | `logout` + change password, 2FA | `BREACH_EMAIL_PW` |
+| Domain breach with `Passwords`, on or after the first email from the site (or that date unknown) | `logout` + change password, 2FA | `BREACH_DOMAIN_PW` |
+| Domain breach with `Passwords`, before the first email from the site | `review` + "change the password if you had an account then" | `BREACH_DOMAIN_PW_EARLIER` |
+| Domain breach without passwords | `keep` ("be wary of phishing") | `BREACH_DOMAIN` |
+| Named connected app with no sign of use in 12 months, or none known | `revoke` | `APP_STALE` |
+| Provider alerts that name no app | `review` (open the connected-apps page) | `PROVIDER_ALERTS` |
+| Sign-in alert | `review` ("if it wasn't you, sign it out") | `SIGNIN_ALERT` |
+| Account or subscription with no email in 36 months | `review` (consider delete) | `DORMANT` |
 | Otherwise | `keep` | `OK` |
 
-The rule table lives in a TOML file, so contributors can adjust it without touching Rust.
+Use is the last email from the site. A connected app's use is the later of the last notice about it and the last email from the site the user signs in to with it, so an app the user still signs in with isn't revoked. `SESSION_UNKNOWN` (`logout` an unrecognised device) comes with M3, when devices pages are read; a Gmail alert can't say whether the user recognises a device.
+
+The rule table lives in `crates/core/data/recommendations.toml` (conditions, action, advice and a reason template per rule), so contributors can adjust it without touching Rust; a test validates it. Recommendations are computed when items are read, not stored, since they depend on today's date. `list` shows each item's action, `show` and `explain <id>` the reason.
 
 ### News ranking
 GDELT results are scored by an outlet tier list (official company domain > major outlets > others) and by date proximity to the breach. Only the top 3 per site are kept, labelled "news mention".

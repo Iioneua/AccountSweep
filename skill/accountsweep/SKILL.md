@@ -54,6 +54,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 
 - Relay the tool's `say` text without adding facts.
 - "What did you find?" → `accountsweep list --agent`. If the result has `next_page`, run it to get the next page, until there is none. "Tell me about X" → `accountsweep show <id> --agent`.
+- "Why?" or "What should I do with X?" → `accountsweep explain <id> --agent` (the id comes from `list`). Relay `data.say` as the reason. It's a suggestion: the user decides, and nothing is done without their approval.
 - "Delete my data" → `accountsweep purge --yes --agent` (only when the user asks).
 - "Stop sharing my email with you" → stop, and run `accountsweep consent --reset --agent`.
 

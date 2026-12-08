@@ -82,10 +82,16 @@ Relay the text, then call `next` again.
 ## done
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ..."}
+{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ... Suggested: log out of 1 and change its password, revoke 2 apps, review 3, keep 4. Ask me why for any item. ..."}
 ```
 
-Relay `say`. The sweep is complete. Calling `next` again returns the same `done`.
+Relay `say`. The sweep is complete. Calling `next` again returns the same `done`. If the user asks why an item has its suggestion, run `accountsweep explain <id> --agent` and relay `data.say`:
+
+```json
+{"schema":"accountsweep.envelope.v1","command":"explain","ok":true,
+ "data":{"id":"acc_18ff31b19232","site":"Example Planner","rec":"revoke","code":"APP_STALE",
+         "say":"Example Planner can still use part of your Google account, and I found no sign you used it in the last 12 months. Revoke its access unless you still use it; you can grant it again later."},"warnings":[]}
+```
 
 ## browser_read / browser_act
 
