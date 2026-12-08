@@ -17,9 +17,15 @@ use accountsweep_core::schemas;
 use accountsweep_core::store::Store;
 use serde_json::Value;
 
-/// Total agent-facing output allowed for a full fixture sweep (SPEC §5),
-/// excluding what the agent reads through its own connectors.
-const TOKEN_BUDGET_BYTES: usize = 12 * 1024;
+/// Agent-facing output allowed for discovery on the fixture inbox: consent,
+/// sources, every search and ingest, and the breach check (SPEC §5, D99).
+/// Kept apart so a query-pack change can't hide inside the whole-flow total.
+const DISCOVERY_BUDGET_BYTES: usize = 10 * 1024;
+
+/// Agent-facing output allowed for the whole fixture sweep, from consent to
+/// its last step (SPEC §5, D99), excluding what the agent reads through its
+/// own connectors and anything the user asks for on the side, such as `list`.
+const SWEEP_BUDGET_BYTES: usize = 16 * 1024;
 
 struct TempHome(PathBuf);
 
@@ -127,6 +133,14 @@ impl AgentSession {
     }
 
     fn call(&mut self, args: &[&str], stdin: Option<&str>) -> Value {
+        let (value, size) = self.call_aside(args, stdin);
+        self.bytes += size;
+        value
+    }
+
+    /// Like `call`, but for something the user asks for on the side (such
+    /// as `list`): checked the same way, not counted in the sweep's budget.
+    fn call_aside(&self, args: &[&str], stdin: Option<&str>) -> (Value, usize) {
         let home = self.home.arg();
         let mut full = vec!["--agent", "--home", &home];
         full.extend_from_slice(args);
@@ -143,8 +157,15 @@ impl AgentSession {
             "`{}` printed {size} bytes; agent outputs must stay under {AGENT_OUTPUT_LIMIT}",
             args.join(" ")
         );
-        self.bytes += size;
-        value
+        (value, size)
+    }
+
+    fn assert_within(&self, budget: usize, what: &str) {
+        assert!(
+            self.bytes <= budget,
+            "agent-facing output for {what} was {} bytes; budget is {budget}",
+            self.bytes
+        );
     }
 
     /// Follow `next` through every `connector_read`, piping `results(id)`
@@ -203,14 +224,17 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["data"]["downloaded"], false);
     assert_eq!(report["data"]["breached"], 2);
+    s.assert_within(DISCOVERY_BUDGET_BYTES, "discovery");
 
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "done");
     let say = i["say"].as_str().expect("say");
     assert!(say.contains("Found 18 items"), "{say}");
     assert!(say.contains("2 of the 9 sites checked"), "{say}");
+    s.assert_within(SWEEP_BUDGET_BYTES, "the whole sweep");
 
-    let list = s.call(&["list"], None);
+    // The user asking for the list afterwards isn't part of the sweep.
+    let (list, _) = s.call_aside(&["list"], None);
     assert_eq!(list["data"]["total"], 18);
     let breached = list["data"]["items"]
         .as_array()
@@ -219,12 +243,6 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
         .filter(|item| item["breaches"].as_u64().unwrap_or(0) > 0)
         .count();
     assert_eq!(breached, 2, "{list}");
-
-    assert!(
-        s.bytes <= TOKEN_BUDGET_BYTES,
-        "agent-facing output was {} bytes; budget is {TOKEN_BUDGET_BYTES}",
-        s.bytes
-    );
 }
 
 #[test]

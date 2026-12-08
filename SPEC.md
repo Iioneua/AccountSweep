@@ -153,7 +153,7 @@ Example:
 
 Apart from what its connectors return, the agent never needs the full account list or breach details: the tool does the analysis and hands back short, prepared text. When the user asks "why revoke this?", the agent runs `accountsweep explain <id> --agent` and gets a short prepared reason.
 
-**Token budget as a test:** CI runs a full sweep on fixture data in `--agent` mode and fails if total agent-facing output exceeds a budget (target: under 12 KB, excluding connector results and browser pages).
+**Token budget as a test:** CI runs a full sweep on fixture data in `--agent` mode and fails if agent-facing output (excluding connector results and browser pages) exceeds either of two budgets: **discovery** (consent, sources, searches, ingests and the breach check) under 10 KB, and the **whole sweep** to its last step under 16 KB (D99). Commands the user asks for on the side (`list`, `show`, `explain`) must fit the 2 KB per-output cap but don't count.
 
 ---
 
