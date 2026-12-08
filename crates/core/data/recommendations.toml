@@ -24,6 +24,9 @@
 #                  {breach_date}  when it happened (needs breach)
 #                  {data}         what it exposed (needs breach)
 #                  {months}       the idle_months value (needs idle_months)
+#                  {news_about}, {news_title}, {news_outlet}, {news_date}
+#                                 the best news mention: the name searched,
+#                                 headline, outlet and day (need news = true)
 #
 # Conditions (all optional):
 #   types        item types the rule applies to: account, subscription,
@@ -37,6 +40,8 @@
 #   breach_when  "after_first_seen" or "before_first_seen": the breach date
 #                compared with the first email found from the site. Unknown
 #                first_seen counts as after (the account may be older)
+#   news         true or false: the opt-in news check found recent security
+#                news naming the site (or, for a publication, its platform)
 #   idle_months  no sign of use in this many months. Unknown counts as idle.
 #                Use is the last email from the site; for a connected app,
 #                the last notice about it or the last email from the site
@@ -60,6 +65,14 @@ breach = "domain"
 breach_data = "Passwords"
 breach_when = "after_first_seen"
 say = "The {breach} breach ({breach_date}) exposed {data}, and your first email from {site} is from {first_seen}, before it. Change that password, and anywhere you reused it, then log out of other sessions."
+
+[[rule]]
+code = "NEWS_RECENT"
+short = "in the news, {news_date}"
+action = "review"
+advice = ["change_password"]
+news = true
+say = "Recent news names {news_about}: \"{news_title}\" ({news_outlet}, {news_date}). It may be a security incident not in Have I Been Pwned's list yet. Read it, and if your account is affected, change that password."
 
 [[rule]]
 code = "BREACH_DOMAIN_PW_EARLIER"

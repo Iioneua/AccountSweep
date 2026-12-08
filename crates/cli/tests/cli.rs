@@ -11,6 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use accountsweep_core::hibp;
+use accountsweep_core::model::NewsMention;
+use accountsweep_core::news;
 use accountsweep_core::output::AGENT_OUTPUT_LIMIT;
 use accountsweep_core::rules::rules;
 use accountsweep_core::schemas;
@@ -109,6 +111,32 @@ fn seed_catalog(home: &TempHome) {
         .expect("opens")
         .replace_catalog(&catalog, &now)
         .expect("stores");
+}
+
+/// Record a news search for every site, as if `accountsweep news` had just
+/// run: one recent mention for Example Bank, none for the rest.
+fn seed_news(home: &TempHome) {
+    let store = Store::open(&home.0).expect("opens");
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formats");
+    for site in news::sites(&store).expect("sites") {
+        let mentions = if site.name == "Example Bank" {
+            vec![NewsMention {
+                about: site.name.clone(),
+                title: "Example Bank customers report login problems after cyberattack".into(),
+                url: "https://smallnews.example/2026/11/bank-outage".into(),
+                outlet: "smallnews.example".into(),
+                seen_on: "2026-11-20".into(),
+                tier: 2,
+            }]
+        } else {
+            Vec::new()
+        };
+        store
+            .record_news(&site.domain, "ok", &mentions, &now)
+            .expect("records");
+    }
 }
 
 fn sweep_file(query_id: &str) -> String {
@@ -236,6 +264,27 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(report["data"]["breached"], 2);
     s.assert_within(DISCOVERY_BUDGET_BYTES, "discovery");
 
+    // The news check: asked, agreed, then run in batches of 6 sites. The
+    // results are recorded here, so `news` finds nothing left to search
+    // and never touches the network; it's called once per batch the real
+    // sweep would need, with the `next` before each.
+    let i = s.call(&["next"], None);
+    assert_eq!(i["do"], "ask_user");
+    assert_eq!(i["key"], "news");
+    assert_eq!(i["input"], "yes_no");
+    assert_eq!(s.call(&["answer", "news", "yes"], None)["ok"], true);
+    for _ in 0..2 {
+        let i = s.call(&["next"], None);
+        let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
+        assert_eq!(command, ["accountsweep", "news", "--agent"]);
+    }
+    seed_news(&s.home);
+    for _ in 0..2 {
+        let report = s.call(&["news"], None);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["data"]["left"], 0, "{report}");
+    }
+
     // The review: a numbered list; the user's reply goes to `answer_with`
     // word for word.
     let i = s.call(&["next"], None);
@@ -245,6 +294,10 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let say = i["say"].as_str().expect("say");
     assert!(say.contains("Found 18 items"), "{say}");
     assert!(say.contains("2 of the 9 sites checked"), "{say}");
+    assert!(
+        say.contains("Recent security news names 1 of the 9 sites searched"),
+        "{say}"
+    );
     assert!(say.contains("\n1. Example Shop — log out"), "{say}");
     let mut reply: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
     reply.push("1 logout, 4 delete".into());
@@ -304,7 +357,26 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let reason = why["data"]["say"].as_str().expect("say");
     assert!(reason.contains("2025-01-15"), "{reason}");
 
+    // The bank is in the news: a review, with the headline as the reason,
+    // and `show` lists the mention with GDELT's attribution.
+    let bank = items
+        .iter()
+        .find(|item| item["site"] == "Example Bank")
+        .expect("bank");
+    let bank_id = bank["id"].as_str().expect("id");
+    let (why, _) = s.call_aside(&["explain", bank_id], None);
+    assert_eq!(why["data"]["code"], "NEWS_RECENT", "{why}");
+    assert_eq!(why["data"]["rec"], "review", "{why}");
     let home = s.home.arg();
+    let out = run(&["--home", &home, "show", bank_id]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Example Bank customers report login problems after cyberattack (smallnews.example, 2026-11-20) [news mention]"),
+        "{text}"
+    );
+    assert!(text.contains(news::ATTRIBUTION), "{text}");
+
     let out = run(&["--agent", "--home", &home, "explain", "acc_000000000000"]);
     assert!(!out.status.success());
     assert_eq!(
@@ -502,6 +574,7 @@ fn review_pages_refuses_stale_lists_and_resets() {
     s.call(&["ingest", "--kind", "gmail_headers"], Some(&batch));
     s.call(&["skip", "gmail"], None);
     s.call(&["skip", "breaches"], None);
+    s.call(&["answer", "news", "no"], None);
 
     // 30 items don't fit on one page; "more" shows the rest.
     let i = s.call(&["next"], None);

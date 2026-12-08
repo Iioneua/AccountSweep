@@ -1,0 +1,5 @@
+{"articles":[
+ {"url":"https://smallnews.example/2026/11/bank-outage","url_mobile":"","title":"Example Bank customers report login problems after cyberattack","seendate":"20261120T081500Z","socialimage":"","domain":"smallnews.example","language":"English","sourcecountry":"United States"},
+ {"url":"https://www.bank.example/news/security-update","url_mobile":"","title":"A security update from Example Bank","seendate":"20261119T170000Z","socialimage":"","domain":"bank.example","language":"English","sourcecountry":"United States"},
+ {"url":"https://smallnews.example/2026/10/banks","url_mobile":"","title":"Ransomware hits regional banks","seendate":"20261005T120000Z","socialimage":"","domain":"smallnews.example","language":"English","sourcecountry":"United States"}
+]}

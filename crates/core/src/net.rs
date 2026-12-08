@@ -16,8 +16,10 @@ use reqwest::tls::Version;
 use crate::error::{Error, Result};
 use crate::output::ErrorCode;
 
-/// The only hosts the tool connects to (exact names, no subdomains).
-pub const ALLOWED_HOSTS: [&str; 1] = ["haveibeenpwned.com"];
+/// The only hosts the tool connects to (exact names, no subdomains): Have I
+/// Been Pwned's breach catalog, and GDELT's news index for the opt-in news
+/// check.
+pub const ALLOWED_HOSTS: [&str; 2] = ["haveibeenpwned.com", "api.gdeltproject.org"];
 
 /// Sent with every request; HIBP requires one that names the client.
 pub const USER_AGENT: &str = concat!(
@@ -127,6 +129,7 @@ mod tests {
     fn allows_only_https_to_listed_hosts() {
         assert!(check_url("https://haveibeenpwned.com/api/v3/breaches").is_ok());
         assert!(check_url("https://HaveIBeenPwned.com/api/v3/breaches").is_ok());
+        assert!(check_url("https://api.gdeltproject.org/api/v2/doc/doc?query=x").is_ok());
         for refused in [
             "http://haveibeenpwned.com/api/v3/breaches",
             "https://example.com/",
@@ -138,6 +141,9 @@ mod tests {
             "https://haveibeenpwned.com@example.com/",
             "https://203.0.113.7/",
             "ftp://haveibeenpwned.com/",
+            "http://api.gdeltproject.org/api/v2/doc/doc",
+            "https://gdeltproject.org/",
+            "https://evil.api.gdeltproject.org/",
             "file:///etc/passwd",
             "not a url",
         ] {

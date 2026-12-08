@@ -13,6 +13,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Error, Result};
 use crate::model::Account;
+use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use crate::review::{
     self, APPROVAL_MAX_AGE, MAX_PAGE_ITEMS, Reply, ReviewList, UserAction, read_back, reply_help,
@@ -30,6 +31,10 @@ pub const SOURCES_KEY: &str = "sources";
 pub const GMAIL_SKIPPED_KEY: &str = "gmail_skipped";
 /// Answer key recorded when the user skips the breach check.
 pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
+/// Answer key for the opt-in news check (yes/no).
+pub const NEWS_KEY: &str = "news";
+/// Answer key recorded when the news check is skipped after a failure.
+pub const NEWS_SKIPPED_KEY: &str = "news_skipped";
 /// Question key of the review list (answered with `accountsweep approve`).
 pub const REVIEW_KEY: &str = "review";
 /// Answer key for the user's yes or no to the read-back.
@@ -398,6 +403,10 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
         ));
     }
 
+    if let Some(step) = news_step(store, now)? {
+        return Ok(step);
+    }
+
     review_step(store, now)
 }
 
@@ -566,9 +575,10 @@ fn review_page(store: &Store, list: &ReviewList, offset: usize) -> Result<(Instr
     let total = list.items.len();
     let header = if offset == 0 {
         format!(
-            "{} {}",
+            "{} {}{}",
             found_text(&store.summary()?),
-            short_breach_text(store)?
+            short_breach_text(store)?,
+            news_text(store)?
         )
     } else {
         String::new()
@@ -644,7 +654,92 @@ fn findings_text(store: &Store, s: &Summary) -> Result<String> {
     } else {
         breach_text(&store.breach_counts()?)
     };
-    Ok(format!("{} {breaches}", found_text(s)))
+    let news = news_text(store)?;
+    Ok(format!("{} {breaches}{news}", found_text(s)))
+}
+
+/// " Recent news names 1 of the 9 sites searched." when the user opted in;
+/// empty otherwise. Sites that couldn't be searched are said to be.
+fn news_text(store: &Store) -> Result<String> {
+    if store.answer(NEWS_KEY)?.as_deref() != Some("yes") {
+        return Ok(String::new());
+    }
+    if store.answer(NEWS_SKIPPED_KEY)?.is_some() {
+        return Ok(" The news check was skipped.".into());
+    }
+    let c = news::counts(store)?;
+    let mut text = match c.with_news {
+        0 => format!(
+            " No recent security news (last 3 months) names any of the {} sites searched.",
+            c.searched
+        ),
+        n => format!(
+            " Recent security news names {n} of the {} sites searched (see the list).",
+            c.searched
+        ),
+    };
+    if c.not_checked > 0 {
+        text.push_str(&format!(" {} couldn't be searched.", c.not_checked));
+    }
+    Ok(text)
+}
+
+/// The opt-in news check: the question (once there are sites to search),
+/// then a run of `accountsweep news` while sites are left. `None` when
+/// there's nothing to do.
+fn news_step(store: &Store, now: OffsetDateTime) -> Result<Option<Instruction>> {
+    if store.answer(NEWS_SKIPPED_KEY)?.is_some() {
+        return Ok(None);
+    }
+    match store.answer(NEWS_KEY)?.as_deref() {
+        None => {
+            let n = news::sites(store)?.len();
+            if n == 0 {
+                return Ok(None);
+            }
+            let sites = if n == 1 { "site" } else { "sites" };
+            Ok(Some(Instruction::new(
+                Phase::Enrich,
+                Step::AskUser {
+                    key: NEWS_KEY,
+                    say: format!(
+                        "I can also look for recent news (the last 3 months) about security incidents at the {n} {sites} I found, which can catch breaches not yet in Have I Been Pwned's list. This sends the names of those {sites} (nothing else about you) from this computer to GDELT, a public news index. It takes about {}. Should I?",
+                        duration_text(n)
+                    ),
+                    input: InputKind::YesNo,
+                    options: Vec::new(),
+                    answer_with: cmd(&["answer", NEWS_KEY]),
+                },
+            )))
+        }
+        Some("yes") => {
+            let left = news::pending_sites(store, now)?.len();
+            if left == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Instruction::new(
+                Phase::Enrich,
+                Step::Run {
+                    command: cmd(&["news", "--agent"]),
+                    say: format!(
+                        "Searching recent news about the sites found ({left} left, about {}). Only their names are sent, to GDELT.",
+                        duration_text(left)
+                    ),
+                },
+            )))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// "45 seconds", "2 minutes": about 5 seconds per site.
+fn duration_text(sites: usize) -> String {
+    let seconds = sites * 5;
+    if seconds < 90 {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds.div_ceil(60))
+    }
 }
 
 /// What `accountsweep approve --chat` did.
@@ -802,6 +897,17 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
                 return Err(invalid(key, "yes or no"));
             }
         }
+        NEWS_KEY => {
+            if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
+                return Err(Error::coded(
+                    ErrorCode::ConsentRequired,
+                    "ask for consent first (run `accountsweep next --agent`)",
+                ));
+            }
+            if value != "yes" && value != "no" {
+                return Err(invalid(key, "yes or no"));
+            }
+        }
         SOURCES_KEY => {
             if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
                 return Err(Error::coded(
@@ -868,9 +974,10 @@ pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
         "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes"),
         "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes"),
+        "news" => store.set_answer(NEWS_SKIPPED_KEY, "yes"),
         other => Err(Error::coded(
             ErrorCode::InvalidAnswer,
-            format!("unknown step '{other}'. Supported: gmail, breaches"),
+            format!("unknown step '{other}'. Supported: gmail, breaches, news"),
         )),
     }
 }

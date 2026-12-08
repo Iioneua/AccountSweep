@@ -14,6 +14,7 @@ use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::{Account, Breach};
 use accountsweep_core::net::Https;
+use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
 use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::store::{self, Store};
@@ -56,10 +57,11 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a step: `gmail` (no Gmail connector) or `breaches` (the breach
-    /// catalog can't be downloaded).
+    /// Skip a step: `gmail` (no Gmail connector), `breaches` (the breach
+    /// catalog can't be downloaded) or `news` (the news index can't be
+    /// reached).
     Skip {
-        /// Step to skip: `gmail` or `breaches`.
+        /// Step to skip: `gmail`, `breaches` or `news`.
         source: String,
     },
     /// Read data the agent collected (JSON on stdin).
@@ -71,6 +73,10 @@ enum Command {
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
     Breaches,
+    /// Search recent security news about the sites found (opt-in; sends
+    /// only their names to GDELT, a public news index). Does a few sites per
+    /// run; `next` asks for another run while sites are left.
+    News,
     /// List what was found.
     List {
         /// Show at most this many items (agent mode defaults to 20 and may
@@ -155,6 +161,7 @@ impl Command {
             Command::Skip { .. } => "skip",
             Command::Ingest { .. } => "ingest",
             Command::Breaches => "breaches",
+            Command::News => "news",
             Command::List { .. } => "list",
             Command::Show { .. } => "show",
             Command::Explain { .. } => "explain",
@@ -383,6 +390,28 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 "\nRun `accountsweep list` to see them. {}",
                 hibp::ATTRIBUTION
             ));
+            Output::same(human, &report)
+        }
+        Command::News => {
+            let store = open_store(cli)?;
+            if store.answer(flow::NEWS_KEY)?.as_deref() != Some("yes") {
+                return Err(Error::coded(
+                    ErrorCode::ConsentRequired,
+                    "the news check sends site names to GDELT, so it runs only after the user agreed; run `accountsweep next` to be asked",
+                ));
+            }
+            let report = news::run(&store, &Https::new()?, &news::SystemClock)?;
+            let mut human = format!(
+                "Searched recent news for {} sites: {} named in security news, {} couldn't be searched, {} left.",
+                report.searched,
+                report.with_news,
+                report.failed + report.skipped,
+                report.left
+            );
+            for w in &report.warnings {
+                human.push_str(&format!("\nNote: {w}"));
+            }
+            human.push_str(&format!("\n{}", news::ATTRIBUTION));
             Output::same(human, &report)
         }
         Command::List { limit, offset } => {
@@ -737,6 +766,21 @@ fn human_account(a: &Account) -> String {
     }
     if !a.breaches.is_empty() {
         s.push_str(&format!("  {}\n", hibp::ATTRIBUTION));
+    }
+    for n in &a.news {
+        s.push_str(&format!(
+            "  {:<11} {} ({}, {}) [{}]\n  {:<11} {}\n",
+            "news",
+            n.title,
+            n.outlet,
+            n.seen_on,
+            news::LABEL,
+            "",
+            n.url
+        ));
+    }
+    if !a.news.is_empty() {
+        s.push_str(&format!("  {}\n", news::ATTRIBUTION));
     }
     if let Some(r) = &a.recommendation {
         s.push_str(&format!(

@@ -11,6 +11,7 @@ use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::AccountType;
 use accountsweep_core::net::Fetch;
+use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use accountsweep_core::recommend;
 use accountsweep_core::rules::{MAX_DISCOVERY_QUERY_LEN, rules};
@@ -114,6 +115,19 @@ fn full_basic_sweep_follows_the_state_machine() {
     };
     assert_eq!(command, &["accountsweep", "breaches", "--agent"]);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+
+    // Then the opt-in news question, which says what leaves the computer.
+    let i = flow::next(&store).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    assert!(matches!(i.step, Step::AskUser { key: "news", .. }), "{i:?}");
+    let say = i.say();
+    assert!(say.contains("the 9 sites I found"), "{say}");
+    assert!(
+        say.contains("GDELT") && say.contains("nothing else about you"),
+        "{say}"
+    );
+    flow::answer(&store, "news", "no").expect("news");
 
     // Then the review: what was found, and the numbered list.
     let i = flow::next(&store).expect("next");
@@ -299,6 +313,7 @@ fn at(hours: i64) -> OffsetDateTime {
 fn reviewing(name: &str) -> (TempHome, Store) {
     let (home, store) = swept(name);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    flow::answer(&store, "news", "no").expect("news");
     (home, store)
 }
 
@@ -561,6 +576,7 @@ fn without_any_catalog_a_failed_download_can_be_skipped() {
         Step::Run { .. }
     ));
     flow::skip(&store, "breaches").expect("skip");
+    flow::answer(&store, "news", "no").expect("news");
     let i = flow::next(&store).expect("next");
     assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
     assert!(
@@ -576,7 +592,7 @@ fn new_items_after_a_check_are_checked_again() {
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
     assert!(matches!(
         flow::next(&store).expect("next").step,
-        Step::AskUser { key: "review", .. }
+        Step::AskUser { key: "news", .. }
     ));
 
     // The check has to be strictly older than the new item to be redone.
@@ -589,6 +605,200 @@ fn new_items_after_a_check_are_checked_again() {
     ));
     let report = hibp::check(&store, &Recorded::catalog(), now()).expect("recheck");
     assert_eq!(report.counts.breached, 3);
+}
+
+/// A clock for the news pacing: starts at [`at(0)`], and `sleep` only moves
+/// it forward (and records how long each wait was).
+struct FakeClock {
+    now: Cell<OffsetDateTime>,
+    slept: std::cell::RefCell<Vec<Duration>>,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        FakeClock {
+            now: Cell::new(at(0)),
+            slept: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+    fn advance(&self, d: Duration) {
+        self.now.set(self.now.get() + d);
+    }
+}
+
+impl news::Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        self.now.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.slept.borrow_mut().push(d);
+        self.advance(d);
+    }
+}
+
+/// A stand-in for GDELT: the recorded answer in `fixtures/gdelt/` for
+/// Example Bank, no articles for every other site; each request takes a
+/// second. `None` answers fail, as if offline.
+struct Gdelt<'a> {
+    clock: &'a FakeClock,
+    online: bool,
+    urls: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> Gdelt<'a> {
+    fn new(clock: &'a FakeClock, online: bool) -> Self {
+        Gdelt {
+            clock,
+            online,
+            urls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Fetch for Gdelt<'_> {
+    fn get(&self, url: &str) -> accountsweep_core::Result<Vec<u8>> {
+        assert!(url.starts_with(news::API_URL), "{url}");
+        self.urls.borrow_mut().push(url.to_string());
+        self.clock.advance(Duration::seconds(1));
+        if !self.online {
+            return Err(accountsweep_core::Error::coded(
+                ErrorCode::Network,
+                "could not reach api.gdeltproject.org",
+            ));
+        }
+        if url.contains("%22Example%20Bank%22") {
+            Ok(fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/gdelt/artlist-bank.json"),
+            )
+            .expect("GDELT fixture exists"))
+        } else {
+            Ok(br#"{"articles":[]}"#.to_vec())
+        }
+    }
+}
+
+/// The fixture sweep, breach-checked, with the news check agreed to.
+fn news_agreed(name: &str) -> (TempHome, Store) {
+    let (home, store) = swept(name);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    flow::answer(&store, "news", "yes").expect("news");
+    (home, store)
+}
+
+#[test]
+fn news_runs_in_short_paced_batches_until_every_site_is_searched() {
+    let (_home, store) = news_agreed("news-batches");
+    let clock = FakeClock::new();
+    let gdelt = Gdelt::new(&clock, true);
+
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, Phase::Enrich);
+    let Step::Run { command, say } = &i.step else {
+        panic!("expected run: {i:?}")
+    };
+    assert_eq!(command, &["accountsweep", "news", "--agent"]);
+    assert!(say.contains("9 left"), "{say}");
+
+    let first = news::run(&store, &gdelt, &clock).expect("first run");
+    assert_eq!(first.searched, news::MAX_SEARCHES_PER_RUN as u32);
+    assert_eq!(first.left, 3);
+    // Requests are at least 5 seconds apart: each took 1, so 4 more waited.
+    let slept = clock.slept.borrow().clone();
+    assert_eq!(slept.len(), news::MAX_SEARCHES_PER_RUN - 1, "{slept:?}");
+    assert!(
+        slept.iter().all(|d| *d == Duration::seconds(4)),
+        "{slept:?}"
+    );
+
+    let i = flow::next_at(&store, clock.now.get()).expect("next");
+    assert!(i.say().contains("3 left"), "{}", i.say());
+    let second = news::run(&store, &gdelt, &clock).expect("second run");
+    assert_eq!((second.searched, second.left), (3, 0));
+    assert_eq!(first.with_news + second.with_news, 1);
+    // Only names went out, and every site once.
+    let urls = gdelt.urls.borrow();
+    assert_eq!(urls.len(), 9);
+    assert!(urls.iter().all(|u| !u.contains('@')), "{urls:?}");
+
+    // Searched sites are left alone for a day.
+    assert!(
+        news::pending_sites(&store, clock.now.get())
+            .expect("pending")
+            .is_empty()
+    );
+    assert_eq!(
+        news::pending_sites(&store, clock.now.get() + Duration::hours(25))
+            .expect("pending")
+            .len(),
+        9
+    );
+
+    // The review says what the news check found, and the bank's item
+    // is now a review: the site's own post first, then other outlets.
+    let (say, _) = review_page(&store, clock.now.get());
+    assert!(
+        say.contains("Recent security news names 1 of the 9 sites searched"),
+        "{say}"
+    );
+    assert!(
+        say.contains("Example Bank — review, in the news, 2026-11-19"),
+        "{say}"
+    );
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+    let bank = accounts
+        .iter()
+        .find(|a| a.site == "Example Bank")
+        .expect("bank");
+    let titles: Vec<&str> = bank.news.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "A security update from Example Bank",
+            "Example Bank customers report login problems after cyberattack",
+        ]
+    );
+    let rec = bank.recommendation.as_ref().expect("one");
+    assert_eq!(rec.code, "NEWS_RECENT");
+    assert!(
+        rec.say.contains("(bank.example, 2026-11-19)"),
+        "{}",
+        rec.say
+    );
+}
+
+#[test]
+fn news_that_cannot_reach_gdelt_records_nothing_and_can_be_skipped() {
+    let (_home, store) = news_agreed("news-offline");
+    let clock = FakeClock::new();
+    let err = news::run(&store, &Gdelt::new(&clock, false), &clock).expect_err("offline");
+    assert_eq!(err.code(), ErrorCode::Network);
+    assert!(err.to_string().contains("accountsweep skip news"), "{err}");
+    assert!(store.news_checks().expect("checks").is_empty());
+
+    // Still due, until the user skips it.
+    assert!(matches!(
+        flow::next(&store).expect("next").step,
+        Step::Run { .. }
+    ));
+    flow::skip(&store, "news").expect("skip");
+    let (say, _) = review_page(&store, at(0));
+    assert!(say.contains("The news check was skipped."), "{say}");
+}
+
+#[test]
+fn news_is_only_searched_after_a_yes() {
+    let (_home, store) = swept("news-consent");
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    assert!(flow::answer(&store, "news", "maybe").is_err());
+    flow::answer(&store, "news", "no").expect("news");
+    let (say, _) = review_page(&store, at(0));
+    assert!(
+        !say.contains("security news") && !say.contains("news check"),
+        "{say}"
+    );
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's

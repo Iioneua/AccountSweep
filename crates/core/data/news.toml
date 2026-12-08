@@ -1,0 +1,26 @@
+# News check (opt-in): recent security news about the sites found.
+#
+# `accountsweep news` searches GDELT's DOC 2.0 API (a public news index,
+# no key) for each site's name together with one of `terms`. GDELT searches
+# a rolling window of the last 3 months only, so this finds recent incidents,
+# including ones Have I Been Pwned doesn't list yet. Only site names are
+# sent, and only after the user agreed.
+#
+# Articles are kept only when their title names the site. They are ranked
+# by outlet: the site's own domain first, then `major_outlets`, then the
+# rest; newest first within each. The top 3 per site are kept and shown as
+# "news mention".
+
+# Words that signal a security incident. Lowercase letters only; GDELT gets
+# them as one OR block: "<site>" (breach OR hacked OR ...).
+terms = ["breach", "breached", "hacked", "hackers", "leak", "leaked", "ransomware", "cyberattack"]
+
+# Outlets ranked above other news sites (registrable domains).
+major_outlets = [
+  "apnews.com", "arstechnica.com", "bbc.co.uk", "bbc.com", "bleepingcomputer.com",
+  "bloomberg.com", "cnbc.com", "cnn.com", "darkreading.com", "engadget.com",
+  "forbes.com", "ft.com", "krebsonsecurity.com", "nytimes.com", "reuters.com",
+  "securityweek.com", "techcrunch.com", "theguardian.com", "therecord.media",
+  "theregister.com", "theverge.com", "washingtonpost.com", "wired.com",
+  "wsj.com", "zdnet.com",
+]

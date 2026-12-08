@@ -112,6 +112,8 @@ pub struct Rule {
     pub breach_when: Option<BreachWhen>,
     /// No sign of use in this many months.
     pub idle_months: Option<u32>,
+    /// Whether the opt-in news check found recent security news.
+    pub news: Option<bool>,
 }
 
 impl Rule {
@@ -122,6 +124,7 @@ impl Rule {
             || self.breach_data.is_some()
             || self.breach_when.is_some()
             || self.idle_months.is_some()
+            || self.news.is_some()
     }
 
     /// Whether `{name}` can be filled for every item this rule matches.
@@ -138,6 +141,7 @@ impl Rule {
             }
             "breach" | "breach_date" | "data" => self.breach.is_some(),
             "months" => self.idle_months.is_some(),
+            "news_about" | "news_title" | "news_outlet" | "news_date" => self.news == Some(true),
             _ => false,
         }
     }
@@ -354,6 +358,9 @@ fn matches<'a>(
     if rule.named.is_some_and(|named| named != a.label.is_some()) {
         return None;
     }
+    if rule.news.is_some_and(|news| news == a.news.is_empty()) {
+        return None;
+    }
     if let Some(months) = rule.idle_months {
         let cutoff = months_before(today, months);
         if activity.is_some_and(|d| d >= cutoff) {
@@ -519,6 +526,14 @@ fn render(template: &str, a: &Account, breach: Option<&Breach>, months: Option<u
                 .map(|b| data_text(&b.data_classes))
                 .unwrap_or_default(),
             "months" => months.map(|m| m.to_string()).unwrap_or_default(),
+            "news_about" => a.news.first().map(|n| n.about.clone()).unwrap_or_default(),
+            "news_title" => a.news.first().map(|n| n.title.clone()).unwrap_or_default(),
+            "news_outlet" => a.news.first().map(|n| n.outlet.clone()).unwrap_or_default(),
+            "news_date" => a
+                .news
+                .first()
+                .map(|n| n.seen_on.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         };
         out.push_str(&value);
@@ -552,6 +567,7 @@ mod tests {
             evidence: BTreeMap::new(),
             status: "new".into(),
             breaches: Vec::new(),
+            news: Vec::new(),
             recommendation: None,
         }
     }
@@ -571,6 +587,7 @@ mod tests {
             evidence: BTreeMap::new(),
             status: "new".into(),
             breaches: Vec::new(),
+            news: Vec::new(),
             recommendation: None,
         }
     }

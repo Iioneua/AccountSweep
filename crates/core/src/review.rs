@@ -549,6 +549,7 @@ mod tests {
             evidence: BTreeMap::new(),
             status: "new".into(),
             breaches: Vec::new(),
+            news: Vec::new(),
             recommendation: None,
         }
     }

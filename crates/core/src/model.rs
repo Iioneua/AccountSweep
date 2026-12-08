@@ -137,10 +137,32 @@ pub struct Account {
     /// domain). Empty when none is known or the item has no domain.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub breaches: Vec<Breach>,
+    /// Recent security news about the item's site (opt-in news check),
+    /// best first. Empty when none was found or the check didn't run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<NewsMention>,
     /// What AccountSweep suggests and why (see `recommend`). Computed when
     /// items are read, not stored: it depends on today's date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<Recommendation>,
+}
+
+/// A recent news article about a security incident at a site, from the
+/// opt-in news check. Shown as a "news mention": the tool doesn't verify it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewsMention {
+    /// The name that was searched for (the site, or its platform).
+    pub about: String,
+    /// The headline.
+    pub title: String,
+    /// The article's address.
+    pub url: String,
+    /// The publishing site (registrable domain).
+    pub outlet: String,
+    /// When the news index first saw it (YYYY-MM-DD).
+    pub seen_on: String,
+    /// 0: the site's own domain, 1: a major outlet, 2: other.
+    pub tier: u8,
 }
 
 /// How a breach was matched to an item.

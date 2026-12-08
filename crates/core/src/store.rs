@@ -15,8 +15,8 @@ use time::format_description::well_known::Rfc3339;
 use crate::classify::{match_key, site_match_keys};
 use crate::error::Result;
 use crate::model::{
-    Account, AccountType, Breach, BreachMatch, NAMED_APP_CONFIDENCE, UNNAMED_ALERT_CONFIDENCE,
-    site_confidence,
+    Account, AccountType, Breach, BreachMatch, NAMED_APP_CONFIDENCE, NewsMention,
+    UNNAMED_ALERT_CONFIDENCE, site_confidence,
 };
 use crate::rules::{Category, rules};
 
@@ -24,7 +24,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -128,6 +128,28 @@ CREATE TABLE approvals (
 ) STRICT;
 ";
 
+/// The opt-in news check: when each site (registrable domain) was searched,
+/// how it went, and the articles kept (public news, replaced on each search).
+const MIGRATION_6: &str = "
+CREATE TABLE news_checks (
+    domain     TEXT PRIMARY KEY,
+    status     TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'skipped')),
+    checked_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE news_mentions (
+    domain  TEXT NOT NULL REFERENCES news_checks(domain) ON DELETE CASCADE,
+    rank    INTEGER NOT NULL,
+    about   TEXT NOT NULL,
+    title   TEXT NOT NULL,
+    url     TEXT NOT NULL,
+    outlet  TEXT NOT NULL,
+    seen_on TEXT NOT NULL,
+    tier    INTEGER NOT NULL,
+    PRIMARY KEY (domain, rank)
+) STRICT;
+";
+
 /// `meta` key: when the breach catalog was downloaded (RFC 3339).
 const CATALOG_FETCHED_AT: &str = "hibp_catalog_fetched_at";
 /// `meta` key: when items were last matched against the catalog.
@@ -144,6 +166,17 @@ pub struct BreachCounts {
     pub not_checked: u32,
     /// Checked sites with at least one known breach.
     pub breached: u32,
+}
+
+/// One site's news check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsCheck {
+    /// `ok`, `failed` or `skipped`.
+    pub status: String,
+    /// When it ran (RFC 3339).
+    pub checked_at: String,
+    /// Articles kept.
+    pub mentions: u32,
 }
 
 /// One stored choice from the review.
@@ -280,6 +313,7 @@ impl Store {
             (3, MIGRATION_3),
             (4, MIGRATION_4),
             (5, MIGRATION_5),
+            (6, MIGRATION_6),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -288,7 +322,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 5, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 6, "add the new migration above");
         Ok(())
     }
 
@@ -483,13 +517,7 @@ impl Store {
         let rows = stmt
             .query_map([], row_to_account)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|mut a| {
-                a.evidence = self.evidence(&a.id)?;
-                a.breaches = self.breaches_of(&a.id)?;
-                Ok(a)
-            })
-            .collect()
+        rows.into_iter().map(|a| self.fill(a)).collect()
     }
 
     /// One item by id.
@@ -504,14 +532,7 @@ impl Store {
                 row_to_account,
             )
             .optional()?;
-        match found {
-            Some(mut a) => {
-                a.evidence = self.evidence(&a.id)?;
-                a.breaches = self.breaches_of(&a.id)?;
-                Ok(Some(a))
-            }
-            None => Ok(None),
-        }
+        found.map(|a| self.fill(a)).transpose()
     }
 
     fn evidence(&self, id: &str) -> Result<BTreeMap<String, u32>> {
@@ -529,6 +550,95 @@ impl Store {
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Record a site's news check, replacing the earlier one.
+    pub fn record_news(
+        &self,
+        domain: &str,
+        status: &str,
+        mentions: &[NewsMention],
+        checked_at: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM news_checks WHERE domain = ?1", [domain])?;
+        tx.execute(
+            "INSERT INTO news_checks (domain, status, checked_at) VALUES (?1, ?2, ?3)",
+            params![domain, status, checked_at],
+        )?;
+        for (rank, m) in mentions.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO news_mentions (domain, rank, about, title, url, outlet, seen_on, tier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    domain,
+                    i64::try_from(rank).unwrap_or(i64::MAX),
+                    m.about,
+                    m.title,
+                    m.url,
+                    m.outlet,
+                    m.seen_on,
+                    m.tier
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every site's news check, by domain.
+    pub fn news_checks(&self) -> Result<BTreeMap<String, NewsCheck>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.domain, c.status, c.checked_at,
+                    (SELECT COUNT(*) FROM news_mentions m WHERE m.domain = c.domain)
+             FROM news_checks c",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    NewsCheck {
+                        status: r.get(1)?,
+                        checked_at: r.get(2)?,
+                        mentions: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    /// News kept for a site, best first.
+    fn news_of(&self, domain: &str) -> Result<Vec<NewsMention>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT about, title, url, outlet, seen_on, tier FROM news_mentions
+             WHERE domain = ?1 ORDER BY rank",
+        )?;
+        let rows = stmt
+            .query_map([domain], |r| {
+                Ok(NewsMention {
+                    about: r.get(0)?,
+                    title: r.get(1)?,
+                    url: r.get(2)?,
+                    outlet: r.get(3)?,
+                    seen_on: r.get(4)?,
+                    tier: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Breaches and news of a loaded item.
+    fn fill(&self, mut a: Account) -> Result<Account> {
+        a.evidence = self.evidence(&a.id)?;
+        a.breaches = self.breaches_of(&a.id)?;
+        if a.provider.is_none()
+            && let Some(domain) = &a.domain
+        {
+            a.news = self.news_of(domain)?;
+        }
+        Ok(a)
     }
 
     /// A small state value.
@@ -769,6 +879,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         last_seen: r.get(8)?,
         evidence: BTreeMap::new(),
         breaches: Vec::new(),
+        news: Vec::new(),
         recommendation: None,
         status: r.get(9)?,
         signed_in_with: r.get(10)?,
