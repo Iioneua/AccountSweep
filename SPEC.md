@@ -169,8 +169,8 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **sources** | `ask_user`: Gmail and/or connected apps & devices; news yes/no. One-line offer of Advanced options |
 | **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps: `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices. **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
 | **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → `run accountsweep news` (if opted in) → rules compute recommendations |
-| **review** | `say` summary (counts + top 5 by risk) → `say` numbered list (site, type, recommendation, one-line reason; max 20 per page) → user replies with numbers and actions. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
-| **approve** | Agent runs `accountsweep approve --chat "<user's reply>"`; the tool parses it and returns a read-back ("I will: log out of Dropbox, revoke 'XYZ' from Google… confirm?"); the user confirms; the tool records the approval. **[A]** TUI: user ticks items, types `yes`, the tool records it |
+| **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
+| **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
 | **verify** | For revokes on pages that can be re-read: `browser_read` 🤖 again → the tool diffs and marks `done_verified`. Otherwise `done_user_confirmed` |
 | **report** | Tool writes `report.html` locally + a short `say` summary: done, failed, handed to you, next steps (change passwords at breached sites, enable 2FA) |
@@ -197,7 +197,8 @@ accountsweep news
 accountsweep list [filters] [--json|--agent] # [Advanced] filters (below)
 accountsweep show <id> | explain <id>
 accountsweep review                          # [Advanced] TUI (local web page `--web` in v0.2)
-accountsweep approve --chat "<reply>"        # Basic approval; always returns a read-back to confirm
+accountsweep approve --list <token> --chat "<reply>"   # Basic: read the reply to the review list; a read-back to confirm follows
+accountsweep approve --reset                 # forget every choice; the review list comes back
 accountsweep mark <item> <result> [--note]
 accountsweep report [--format table|md|html|json] [--out]
 accountsweep log

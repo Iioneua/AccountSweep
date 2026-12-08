@@ -14,6 +14,29 @@
 - Then run `answer_with` plus the value: `accountsweep answer consent yes --agent`.
 - If the user's reply is unclear, ask again. Never pick for them.
 
+## ask_user: the review list (`input: text`)
+
+```json
+{"schema":"accountsweep.next.v1","phase":"review","do":"ask_user","key":"review","input":"text",
+ "say":"Found 18 items linked to your email: ... My suggestions, most urgent first (1-18 of 18):\n1. Example Shop — log out, breach with passwords, 2025-01-15\n2. Example Planner (app) — revoke, no sign of use in 12 months\n...\nReply with numbers and actions (logout, revoke, delete, keep), e.g. \"1 logout, 5 6 revoke\"; \"suggested\" for all my suggestions; or \"none\". Nothing is done without your confirmation.",
+ "answer_with":["accountsweep","approve","--list","6a8f95b1905c","--chat"]}
+```
+
+- Show `say` with its line breaks (the numbered list), then wait for the user's reply.
+- Append the reply word for word (quoted heredoc, see SKILL.md): `accountsweep approve --list 6a8f95b1905c --chat "<reply>" --agent`. The tool reads it, not you.
+- The reply comes back as `{"result":"selected","items":2}` (a read-back follows), `{"result":"page","from":19}` (the next page follows) or `{"result":"nothing"}`. Then call `next` again.
+- `INVALID_ANSWER`: relay the message and ask again. `LIST_CHANGED`: call `next` and show the new list.
+
+## ask_user: the read-back (`approve_confirm`)
+
+```json
+{"schema":"accountsweep.next.v1","phase":"approve","do":"ask_user","key":"approve_confirm","input":"yes_no",
+ "say":"Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan? ...",
+ "answer_with":["accountsweep","answer","approve_confirm"]}
+```
+
+Show it as given and wait. Only the user's own yes approves: `accountsweep answer approve_confirm yes --agent`. On no, run it with `no`; the list comes back so they can choose again.
+
 ## connector_read
 
 ```json
@@ -82,10 +105,10 @@ Relay the text, then call `next` again.
 ## done
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ... Suggested: log out of 1 and change its password, revoke 2 apps, review 3, keep 4. Ask me why for any item. ..."}
+{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ... You approved: log out of 1, delete 1. Acting on approvals comes in a later version of AccountSweep; ..."}
 ```
 
-Relay `say`. The sweep is complete. Calling `next` again returns the same `done`. If the user asks why an item has its suggestion, run `accountsweep explain <id> --agent` and relay `data.say`:
+Relay `say`. The sweep is complete (in this version, approved actions aren't carried out yet; the summary says so). Calling `next` again returns the same `done`. If the user asks why an item has its suggestion, run `accountsweep explain <id> --agent` and relay `data.say`:
 
 ```json
 {"schema":"accountsweep.envelope.v1","command":"explain","ok":true,
