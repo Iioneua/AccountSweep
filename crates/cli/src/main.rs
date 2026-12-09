@@ -58,11 +58,10 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a step: `gmail` (no Gmail connector), `breaches` (the breach
-    /// catalog can't be downloaded) or `news` (the news index can't be
-    /// reached).
+    /// Skip a step: `gmail` (no Gmail connector) or `breaches` (the breach
+    /// catalog can't be downloaded).
     Skip {
-        /// Step to skip: `gmail`, `breaches` or `news`.
+        /// Step to skip: `gmail` or `breaches`.
         source: String,
     },
     /// Read data the agent collected (JSON on stdin).
@@ -74,9 +73,10 @@ enum Command {
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
     Breaches,
-    /// Search recent security news about the sites found (opt-in; sends
-    /// only their names to GDELT, a public news index). Does a few sites per
-    /// run; `next` asks for another run while sites are left.
+    /// Search recent security news about the sites found. Not part of the
+    /// sweep: it sends only the sites' names to GDELT, a public news index,
+    /// so it runs only after `accountsweep answer news yes`. Does a few
+    /// sites per run; run it again while sites are left.
     News,
     /// List what was found.
     List {
@@ -411,7 +411,7 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             if store.answer(flow::NEWS_KEY)?.as_deref() != Some("yes") {
                 return Err(Error::coded(
                     ErrorCode::ConsentRequired,
-                    "the news check sends site names to GDELT, so it runs only after the user agreed; run `accountsweep next` to be asked",
+                    "the news check sends the names of the sites found to GDELT, a public news index, so it runs only after the user agreed: `accountsweep answer news yes`",
                 ));
             }
             let report = news::run(&store, &Https::new()?, &news::SystemClock)?;
@@ -424,6 +424,9 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             );
             for w in &report.warnings {
                 human.push_str(&format!("\nNote: {w}"));
+            }
+            if report.left > 0 {
+                human.push_str("\nRun `accountsweep news` again for the rest.");
             }
             human.push_str(&format!("\n{}", news::ATTRIBUTION));
             Output::same(human, &report)

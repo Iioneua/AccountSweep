@@ -264,29 +264,8 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(report["data"]["breached"], 2);
     s.assert_within(DISCOVERY_BUDGET_BYTES, "discovery");
 
-    // The news check: asked, agreed, then run in batches of 6 sites. The
-    // results are recorded here, so `news` finds nothing left to search
-    // and never touches the network; it's called once per batch the real
-    // sweep would need, with the `next` before each.
-    let i = s.call(&["next"], None);
-    assert_eq!(i["do"], "ask_user");
-    assert_eq!(i["key"], "news");
-    assert_eq!(i["input"], "yes_no");
-    assert_eq!(s.call(&["answer", "news", "yes"], None)["ok"], true);
-    for _ in 0..2 {
-        let i = s.call(&["next"], None);
-        let command: Vec<String> = serde_json::from_value(i["command"].clone()).expect("argv");
-        assert_eq!(command, ["accountsweep", "news", "--agent"]);
-    }
-    seed_news(&s.home);
-    for _ in 0..2 {
-        let report = s.call(&["news"], None);
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["data"]["left"], 0, "{report}");
-    }
-
-    // The review: a numbered list; the user's reply goes to `answer_with`
-    // word for word.
+    // The review, straight after the breach check (no news step, D119): a
+    // numbered list; the user's reply goes to `answer_with` word for word.
     let i = s.call(&["next"], None);
     assert_eq!(i["do"], "ask_user");
     assert_eq!(i["phase"], "review");
@@ -294,10 +273,7 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let say = i["say"].as_str().expect("say");
     assert!(say.contains("Found 18 items"), "{say}");
     assert!(say.contains("2 of the 9 sites checked"), "{say}");
-    assert!(
-        say.contains("Recent security news names 1 of the 9 sites searched"),
-        "{say}"
-    );
+    assert!(!say.contains("security news"), "{say}");
     assert!(say.contains("\n1. Example Shop — log out"), "{say}");
     let mut reply: Vec<String> = serde_json::from_value(i["answer_with"].clone()).expect("argv");
     reply.push("1 logout, 4 delete".into());
@@ -378,12 +354,61 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     let reason = why["data"]["say"].as_str().expect("say");
     assert!(reason.contains("2025-01-15"), "{reason}");
 
+    let home = s.home.arg();
+    let out = run(&["--agent", "--home", &home, "explain", "acc_000000000000"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        single_line(&out, "envelope.v1")["error"]["code"],
+        "NOT_FOUND"
+    );
+}
+
+#[test]
+fn news_runs_only_when_the_user_asks_for_it() {
+    let mut s = AgentSession::new("news-on-request");
+    s.call(&["answer", "consent", "yes"], None);
+    s.call(&["answer", "sources", "gmail"], None);
+    s.run_searches(sweep_file);
+    seed_catalog(&s.home);
+    assert_eq!(s.call(&["breaches"], None)["ok"], true);
+
+    // The sweep never asks about news, and `news` refuses until the user
+    // agreed, saying how to agree.
+    assert_eq!(s.call(&["next"], None)["key"], "review");
+    let refused = s.refused(&["news"]);
+    assert_eq!(refused["error"]["code"], "CONSENT_REQUIRED", "{refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("GDELT") && message.contains("accountsweep answer news yes"),
+        "{message}"
+    );
+
+    // After the user's yes, a run with every site already searched (seeded
+    // here, so no network) finds nothing left, and the review says what
+    // the search found.
+    assert_eq!(s.call(&["answer", "news", "yes"], None)["ok"], true);
+    seed_news(&s.home);
+    let report = s.call(&["news"], None);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["data"]["left"], 0, "{report}");
+    let i = s.call(&["next"], None);
+    assert_eq!(i["key"], "review");
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.contains("Recent security news names 1 of the 9 sites searched"),
+        "{say}"
+    );
+
     // The bank is in the news: a review, with the headline as the reason,
     // and `show` lists the mention with GDELT's attribution.
-    let bank = items
+    let (list, _) = s.call_aside(&["list"], None);
+    let bank = list["data"]["items"]
+        .as_array()
+        .expect("items")
         .iter()
         .find(|item| item["site"] == "Example Bank")
-        .expect("bank");
+        .expect("bank")
+        .clone();
     let bank_id = bank["id"].as_str().expect("id");
     let (why, _) = s.call_aside(&["explain", bank_id], None);
     assert_eq!(why["data"]["code"], "NEWS_RECENT", "{why}");
@@ -397,13 +422,6 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
         "{text}"
     );
     assert!(text.contains(news::ATTRIBUTION), "{text}");
-
-    let out = run(&["--agent", "--home", &home, "explain", "acc_000000000000"]);
-    assert!(!out.status.success());
-    assert_eq!(
-        single_line(&out, "envelope.v1")["error"]["code"],
-        "NOT_FOUND"
-    );
 }
 
 #[test]
@@ -595,7 +613,6 @@ fn review_pages_refuses_stale_lists_and_resets() {
     s.call(&["ingest", "--kind", "gmail_headers"], Some(&batch));
     s.call(&["skip", "gmail"], None);
     s.call(&["skip", "breaches"], None);
-    s.call(&["answer", "news", "no"], None);
 
     // 30 items don't fit on one page; "more" shows the rest.
     let i = s.call(&["next"], None);

@@ -119,26 +119,18 @@ fn full_basic_sweep_follows_the_state_machine() {
     assert_eq!(command, &["accountsweep", "breaches", "--agent"]);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
 
-    // Then the opt-in news question, which says what leaves the computer.
-    let i = flow::next(&store).expect("next");
-    assert_valid_instruction(&i);
-    assert_eq!(i.phase, Phase::Enrich);
-    assert!(matches!(i.step, Step::AskUser { key: "news", .. }), "{i:?}");
-    let say = i.say();
-    assert!(say.contains("the 9 sites I found"), "{say}");
-    assert!(
-        say.contains("GDELT") && say.contains("nothing else about you"),
-        "{say}"
-    );
-    flow::answer(&store, "news", "no").expect("news");
-
-    // Then the review: what was found, and the numbered list.
+    // Then straight to the review (no news question, D119): what was
+    // found, and the numbered list.
     let i = flow::next(&store).expect("next");
     assert_valid_instruction(&i);
     assert_eq!(i.phase, Phase::Review);
     assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
     let say = i.say();
     assert!(say.contains("Found 18 items"), "summary: {say}");
+    assert!(
+        !say.contains("security news") && !say.contains("news check"),
+        "{say}"
+    );
     assert!(
         say.contains("2 of the 9 sites checked had a known breach"),
         "{say}"
@@ -316,7 +308,6 @@ fn at(hours: i64) -> OffsetDateTime {
 fn reviewing(name: &str) -> (TempHome, Store) {
     let (home, store) = swept(name);
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
-    flow::answer(&store, "news", "no").expect("news");
     (home, store)
 }
 
@@ -600,7 +591,6 @@ fn without_any_catalog_a_failed_download_can_be_skipped() {
         Step::Run { .. }
     ));
     flow::skip(&store, "breaches").expect("skip");
-    flow::answer(&store, "news", "no").expect("news");
     let i = flow::next(&store).expect("next");
     assert!(matches!(i.step, Step::AskUser { key: "review", .. }));
     assert!(
@@ -616,7 +606,7 @@ fn new_items_after_a_check_are_checked_again() {
     hibp::check(&store, &Recorded::catalog(), now()).expect("check");
     assert!(matches!(
         flow::next(&store).expect("next").step,
-        Step::AskUser { key: "news", .. }
+        Step::AskUser { key: "review", .. }
     ));
 
     // The check has to be strictly older than the new item to be redone.
@@ -735,14 +725,13 @@ fn news_runs_in_short_paced_batches_until_every_site_is_searched() {
     let clock = FakeClock::new();
     let gdelt = Gdelt::new(&clock, true);
 
-    let i = flow::next_at(&store, at(0)).expect("next");
-    assert_valid_instruction(&i);
-    assert_eq!(i.phase, Phase::Enrich);
-    let Step::Run { command, say } = &i.step else {
-        panic!("expected run: {i:?}")
-    };
-    assert_eq!(command, &["accountsweep", "news", "--agent"]);
-    assert!(say.contains("9 left"), "{say}");
+    // Agreeing doesn't put the news check into the sweep: `next` goes on
+    // to the review, and the review says nothing about news yet.
+    let (say, _) = review_page(&store, at(0));
+    assert!(
+        !say.contains("security news") && !say.contains("news check"),
+        "{say}"
+    );
 
     let first = news::run(&store, &gdelt, &clock).expect("first run");
     assert_eq!(first.searched, news::MAX_SEARCHES_PER_RUN as u32);
@@ -755,8 +744,6 @@ fn news_runs_in_short_paced_batches_until_every_site_is_searched() {
         "{slept:?}"
     );
 
-    let i = flow::next_at(&store, clock.now.get()).expect("next");
-    assert!(i.say().contains("3 left"), "{}", i.say());
     let second = news::run(&store, &gdelt, &clock).expect("second run");
     assert_eq!((second.searched, second.left), (3, 0));
     assert_eq!(first.with_news + second.with_news, 1);
@@ -813,22 +800,22 @@ fn news_runs_in_short_paced_batches_until_every_site_is_searched() {
 }
 
 #[test]
-fn news_that_cannot_reach_gdelt_records_nothing_and_can_be_skipped() {
+fn news_that_cannot_reach_gdelt_records_nothing_and_holds_nothing_up() {
     let (_home, store) = news_agreed("news-offline");
     let clock = FakeClock::new();
     let err = news::run(&store, &Gdelt::new(&clock, false), &clock).expect_err("offline");
     assert_eq!(err.code(), ErrorCode::Network);
-    assert!(err.to_string().contains("accountsweep skip news"), "{err}");
+    assert!(err.to_string().contains("accountsweep news"), "{err}");
     assert!(store.news_checks().expect("checks").is_empty());
 
-    // Still due, until the user skips it.
-    assert!(matches!(
-        flow::next(&store).expect("next").step,
-        Step::Run { .. }
-    ));
-    flow::skip(&store, "news").expect("skip");
+    // The sweep goes on to the review, which doesn't mention news, and
+    // there's no news step to skip any more.
     let (say, _) = review_page(&store, at(0));
-    assert!(say.contains("The news check was skipped."), "{say}");
+    assert!(
+        !say.contains("security news") && !say.contains("news check"),
+        "{say}"
+    );
+    assert!(flow::skip(&store, "news").is_err());
 }
 
 #[test]
@@ -851,10 +838,12 @@ fn a_refusing_gdelt_ends_the_run_without_marking_sites() {
     assert_eq!((report.searched, report.failed, report.left), (2, 0, 7));
     assert!(report.warnings[0].contains("429"), "{:?}", report.warnings);
     assert_eq!(store.news_checks().expect("checks").len(), 2);
-    assert!(matches!(
-        flow::next_at(&store, clock.now.get()).expect("next").step,
-        Step::Run { .. }
-    ));
+    assert_eq!(
+        news::pending_sites(&store, clock.now.get())
+            .expect("pending")
+            .len(),
+        7
+    );
 }
 
 #[test]
@@ -902,7 +891,7 @@ fn the_report_lists_everything_with_the_plan_and_next_steps() {
         ),
         (10, 2)
     );
-    assert_eq!(r.checks.news.status, report::CheckStatus::Declined);
+    assert_eq!(r.checks.news.status, report::CheckStatus::NotRun);
     assert_eq!(r.plan.status, report::PlanStatus::Approved);
     let steps: Vec<&str> = r.plan.steps.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(

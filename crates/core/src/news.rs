@@ -398,7 +398,7 @@ fn wait_for_gap(store: &Store, clock: &dyn Clock) -> Result<()> {
 /// When GDELT refuses the first search of a run (HTTP 429). It does so even
 /// to a single request after a long pause when it's busy or limits the
 /// user's network, so this isn't a pacing problem the tool can fix.
-pub const REFUSED_MESSAGE: &str = "GDELT (the news index) is refusing requests from this network right now: it answered 429 Too Many Requests to the first search, although AccountSweep waits 5 seconds between searches. This usually passes. Try again later (`accountsweep news`), or run `accountsweep skip news` to finish without the news check.";
+pub const REFUSED_MESSAGE: &str = "GDELT (the news index) is refusing requests from this network right now: it answered 429 Too Many Requests to the first search, although AccountSweep waits 5 seconds between searches. It often refuses most requests for hours. Nothing was recorded; try again later with `accountsweep news`. The rest of the sweep doesn't need it.";
 
 /// When GDELT refuses a later search of a run (HTTP 429).
 const SLOWED_DOWN_WARNING: &str = "GDELT stopped answering (429 Too Many Requests), so this run ended early; the sites left are searched in the next run.";
@@ -441,7 +441,7 @@ pub fn run(store: &Store, fetch: &dyn Fetch, clock: &dyn Clock) -> Result<NewsRe
             Err(e) if first => {
                 return Err(Error::coded(
                     ErrorCode::Network,
-                    format!("{e}. To finish without the news check, run `accountsweep skip news`."),
+                    format!("{e}. Nothing was recorded; try again later with `accountsweep news`."),
                 ));
             }
             Err(e) => Err(e.to_string()),
