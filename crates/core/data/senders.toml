@@ -131,3 +131,20 @@ named_by_address = ["substack.com"]
 "whatsapp.com" = "WhatsApp"
 "wix.com" = "Wix"
 "wordpress.com" = "WordPress"
+
+# The provider of the searched mailbox. Gmail is a Google account, so mail
+# from Google's own services (Google One, Firebase, the family group…) is the
+# user's own account, not a sign-up to clean up: its item gets this name, and
+# the MAILBOX_ACCOUNT recommendation says so (D122). `domain` is a site domain
+# (after aliases).
+[mailbox]
+domain = "google.com"
+site = "Google (this Gmail account)"
+
+# Services worth their own item although their sender shares the site's
+# domain, by exact sender address. All their mail counts as `category`,
+# whatever search found it. The address only picks the item; it isn't stored.
+[[service]]
+address = "googleone-noreply@google.com"
+site = "Google One"
+category = "subscription"

@@ -10,7 +10,7 @@
 #   q            Gmail search syntax
 #   category     category of every match; a subject, when sent, can refine it
 #                (welcome, password_reset, receipt, subscription, notification,
-#                newsletter, security_alert)
+#                account_notice, newsletter, security_alert)
 #   max_results  cap per query (1-100); keeps the agent's token use bounded
 #   also_send    optional: extra fields the agent must send, "subject" and/or
 #                "date". Ask only where the tool needs them: every field costs
@@ -25,8 +25,10 @@
 #                room: at most 300 characters.
 #   rounds       optional (default 1, at most 5; more than 1 needs
 #                exclude_known): the tool hands the search out again, with the
-#                new senders excluded too, while a round fills `max_results`
-#                and still finds new items.
+#                new senders excluded too, while a round is full and still
+#                finds new items. A round counts as full from 3/4 of
+#                `max_results`: the connector often returns fewer results than
+#                asked for even when more match (32 of 40 on real mail).
 #
 # Order matters: the agent runs searches in this order, and a message is
 # stored only the first time it is seen. Alert searches come first because
@@ -80,6 +82,17 @@ id = "social_signins"
 category = "welcome"
 max_results = 30
 q = '("Sign in with Google" OR "Sign in with Apple" OR "Log in with Facebook" OR "Continue with Google") -from:(accounts.google.com OR noreply-accounts@google.com OR accountprotection.microsoft.com)'
+
+# Notices only account holders get: a site's own "new sign-in" mail and
+# updates to its terms or privacy policy (seen on real mail, 2026-12: an
+# account found only through its marketing mail had both, in Gmail's Updates
+# tab, past where the `updates` search reached). The providers' own sign-in
+# alerts are left out: the alert searches cover them.
+[[query]]
+id = "account_notices"
+category = "account_notice"
+max_results = 40
+q = 'subject:("new sign-in" OR "new sign in" OR "new login" OR "our terms" OR "terms of service" OR "terms of use" OR "privacy policy") -from:(accounts.google.com OR accountprotection.microsoft.com)'
 
 [[query]]
 id = "newsletter_platforms"
