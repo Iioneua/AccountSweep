@@ -125,7 +125,7 @@ Recipes may only link to the site itself over HTTPS, and their text may hold no 
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
-- [ ] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification, Claude Code plugin (**Basic complete**)
+- [ ] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification ✓, report and skill, Claude Code plugin (**Basic complete**)
 - [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
 - [ ] **M6:** skill evals, docs, release workflow, v0.1

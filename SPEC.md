@@ -138,7 +138,7 @@ It returns exactly one instruction (8 types):
 | `ask_user` | Ask this question (text + options prepared by the tool) | Asks it, then runs `accountsweep answer <key> <value>` |
 | `human_step` | The user must do something outside chat (OAuth consent, TUI review, open a report) | Relays `say`, waits for "done", then calls `next` |
 | `connector_read` | Run these Gmail searches with your connector; keep only the listed fields | Runs each query, pipes the fields to `accountsweep ingest --kind gmail_headers` without analysing them |
-| `browser_read` | Open `url`, extract items matching `extract` schema | Reads the page, pipes JSON to `accountsweep ingest --kind <kind>` |
+| `browser_read` | Open `url`, read only the names listed (`extract`), change nothing | Reads the page, pipes the names and a status (`read`, `sign_in`, `different_account`, `unavailable`) to `ingest_with`; never signs in |
 | `browser_act` | Execute this action card (§9) | Does the steps in the visible browser and stops at `stop_if`, then `accountsweep mark <item> <result>` |
 | `say` | Relay this prepared summary | Prints it as is |
 | `done` | Sweep complete | Relays the final summary |
@@ -167,12 +167,12 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 |---|---|
 | **setup** | 🤖 checks `accountsweep --version`, installs it if missing (release download + checksum). Tool creates the DB, shows the disclaimer, then `ask_user` **consent**: what the AI provider will see in Basic, and that AccountSweep never receives it. Consent is recorded with a timestamp; no consent → the tool offers the Advanced paths or stops |
 | **sources** | `ask_user`: Gmail and/or connected apps & devices. One-line offer of Advanced options |
-| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps: `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices. **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
+| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps (source `connected_apps`, unless `skip browser`): `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices, once per sweep → `ingest --kind <page>`; names merge with Gmail's apps and devices (D131). **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
 | **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → rules compute recommendations. The news check isn't part of the sweep (D119): it runs only when the user asks (see **News check**) |
 | **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item, one at a time in the order chosen: `browser_act` 🤖 with its action card → `mark <item> <result>`. Where the card says `agent_clicks = false`, and for every final delete click, the agent opens the page and guides; the user 👤 clicks. Without a browser (`skip browser`) or a known site, a guided `ask_user` 👤 (URL + steps; done / couldn't / skip) answered with `mark` (D130) |
-| **verify** | For revokes on pages that can be re-read: `browser_read` 🤖 again → the tool diffs and marks `done_verified`. Otherwise `done_user_confirmed` |
+| **verify** | After a revoke marked done on an app its page listed: `browser_read` 🤖 the same page again (`ingest --kind <page> --verify <item>`) → the tool diffs: gone `done_verified`, still listed `failed`, page not read unchanged. Otherwise the result stays `done_user_confirmed` (D131) |
 | **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan, next steps (change passwords at breached sites, 2FA, do the plan yourself until M3; from M3 also what was done, failed and handed to you), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
 
 The state is stored in SQLite, so the sweep can be stopped and resumed at any time (`accountsweep next` continues where it left off).
@@ -190,7 +190,7 @@ accountsweep auth gmail | status | revoke    # [Advanced] own OAuth; tokens only
 accountsweep keys set hibp                   # [Advanced] prompt, never argv
 accountsweep scan gmail [--since] [--max]    # [Advanced] needs auth gmail
 accountsweep import <file> [--format bitwarden|chrome|csv]   # [Advanced]
-accountsweep ingest --kind <kind>            # stdin JSON from the agent (connector_read, browser_read); strict schema
+accountsweep ingest --kind <kind> [--verify <item>]   # stdin JSON from the agent (connector_read, browser_read); strict schema; --verify: a page read that checks a revoke
 accountsweep breaches [--check-email]        # --check-email is [Advanced]
 accountsweep skip gmail|breaches|browser     # go on without a source or step; browser: guided steps instead of browser ones
 accountsweep news                            # on request, after `answer news yes`: recent security news for the sites found, ≤ 6 per run
@@ -216,7 +216,7 @@ accountsweep purge                           # delete DB, config, keychain entri
 - `q` quits.
 
 **Ingest kinds** (strict schemas, unknown fields rejected; fields like `body`, `snippet` or `password` are a hard error):
-`gmail_headers` (`message_id` and `from` always; `subject` and `date` only, and only when a query asks for them in `also_send`; a missing date is read from the Gmail id at day precision), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices`.
+`gmail_headers` (`message_id` and `from` always; `subject` and `date` only, and only when a query asks for them in `also_send`; a missing date is read from the Gmail id at day precision), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices` (`ingest-page-items.v1`: `status` and the names listed, nothing else; items only when `status` is `read`).
 
 ---
 
@@ -259,14 +259,16 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 | Recent security news names the site (news check, on request) | `review` + change password if affected | `NEWS_RECENT` |
 | Domain breach with `Passwords`, before the first email from the site | `review` + "change the password if you had an account then" | `BREACH_DOMAIN_PW_EARLIER` |
 | Domain breach without passwords | `keep` ("be wary of phishing") | `BREACH_DOMAIN` |
+| Named connected app its provider's page no longer lists | `keep` ("probably lost its access") | `APP_GONE` |
 | Named connected app with no sign of use in 12 months, or none known | `revoke` | `APP_STALE` |
 | Provider alerts that name no app | `review` (open the connected-apps page) | `PROVIDER_ALERTS` |
+| Device its provider's devices page lists | `review` ("if you don't recognise it, sign it out") | `SESSION_UNKNOWN` |
 | Sign-in alert | `review` ("if it wasn't you, sign it out") | `SIGNIN_ALERT` |
 | The searched mailbox's own account (Gmail: the Google account) | `keep` ("the account being checked") | `MAILBOX_ACCOUNT` |
 | Account or subscription with no email in 36 months | `review` (consider delete) | `DORMANT` |
 | Otherwise | `keep` | `OK` |
 
-Use is the last email from the site. A connected app's use is the later of the last notice about it and the last email from the site the user signs in to with it, so an app the user still signs in with isn't revoked. `SESSION_UNKNOWN` (`logout` an unrecognised device) comes with M3, when devices pages are read; a Gmail alert can't say whether the user recognises a device.
+Use is the last email from the site. A connected app's use is the later of the last notice about it and the last email from the site the user signs in to with it, so an app the user still signs in with isn't revoked. `APP_GONE` and `SESSION_UNKNOWN` need the account pages read (D131); neither the tool nor a Gmail alert can say whether the user recognises a device, so `SESSION_UNKNOWN` asks them to look.
 
 The rule table lives in `crates/core/data/recommendations.toml` (conditions, action, advice and a reason template per rule), so contributors can adjust it without touching Rust; a test validates it. Recommendations are computed when items are read, not stored, since they depend on today's date. `list` shows each item's action, `show` and `explain <id>` the reason.
 
