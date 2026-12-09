@@ -6,6 +6,9 @@
   "site": "Example Shop",
   "action": "delete",
   "url": "https://shop.example/account/delete",
+  "stay_on": [
+    "notes.example"
+  ],
   "steps": [
     "Delete it."
   ],

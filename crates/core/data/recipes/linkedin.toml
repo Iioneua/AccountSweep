@@ -10,5 +10,6 @@ steps = [
     "Find the list of places where the LinkedIn account is signed in.",
     "Choose \"Sign out of all sessions\" (the current one stays signed in), then confirm.",
 ]
+expect = ["Where you're signed in", "Sign out of all sessions"]
 success = "Only the current session is listed."
 fallback = "No sign-out option? Advise the user to change their LinkedIn password under \"Sign in & security\"."

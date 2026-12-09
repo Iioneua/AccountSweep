@@ -744,7 +744,7 @@ const ACT_CHOICES: [Choice; 3] = [
 ];
 
 /// Added to a card from a recipe nobody has followed on a real account yet.
-const DRAFT_NOTE: &str = " These steps are a draft: if the page looks different, follow their intent and stop at anything unexpected.";
+const DRAFT_NOTE: &str = " Draft steps: follow their intent and stop at surprises.";
 
 /// The first approved step without a result, in the order the user chose,
 /// or the page read that checks a revoke just marked done.

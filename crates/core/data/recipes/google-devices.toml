@@ -17,5 +17,6 @@ steps_any = [
     "Show the user the devices where their Google Account is signed in; don't sign anything out yet.",
     "Sign out only the devices the user names: open each and choose \"Sign out\". Never sign out the device you are working on.",
 ]
+expect = ["Your devices", "Where you're signed in"]
 success = "The device is no longer listed as signed in."
 fallback = "If a device the user doesn't recognise was signed in, advise them to change their Google password on the Security page."

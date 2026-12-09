@@ -8,8 +8,9 @@
 //! Rules checked for every recipe ([`parse`]): HTTPS links on the recipe's
 //! own site only (no query, fragment, port or user part), no links in the
 //! text, only the `{name}` placeholder, size limits, and a date for verified
-//! recipes. On every card: all seven hard stops, and `delete` is never
-//! clicked by the agent.
+//! recipes. Each action names texts its page must show (`expect`). On every
+//! card: the domains the agent may be on (`stay_on`), all eight hard stops
+//! (`wrong_page` among them), and `delete` is never clicked by the agent.
 //!
 //! Recipes start as `draft` and become `verified` (with `last_verified`)
 //! once their steps were followed on a real account.
@@ -52,7 +53,9 @@ const FILES: [(&str, &str); 9] = [
 pub const GENERIC: &str = "generic";
 
 /// Where the agent stops and hands over to the user, on every card.
-pub const STOPS: [&str; 7] = [
+/// `wrong_page`: the address left `stay_on`, or the page shows none of the
+/// card's `expect` texts before the first click.
+pub const STOPS: [&str; 8] = [
     "sign_in",
     "password",
     "two_factor",
@@ -60,6 +63,7 @@ pub const STOPS: [&str; 7] = [
     "payment",
     "different_account",
     "unexpected_warning",
+    "wrong_page",
 ];
 
 /// What `mark` accepts after a card (`next.v1` `browser_act.results`).
@@ -81,6 +85,12 @@ const MAX_TEXT_CHARS: usize = 300;
 const MAX_STEPS: usize = 10;
 /// Longest recipe URL.
 const MAX_URL_CHARS: usize = 300;
+/// Most `expect` texts per action.
+const MAX_EXPECT: usize = 3;
+/// Shortest and longest `expect` text.
+const EXPECT_CHARS: std::ops::RangeInclusive<usize> = 3..=60;
+/// Most extra domains (`also_on`) a recipe's pages may move to.
+const MAX_ALSO_ON: usize = 3;
 /// Largest recipe file `recipes validate` reads.
 pub const MAX_RECIPE_BYTES: usize = 64 * 1024;
 
@@ -119,6 +129,10 @@ pub struct RecipeAction {
     /// user picks from the page. Required when `steps` use `{name}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps_any: Vec<String>,
+    /// Texts the page shows (any one of them): the agent checks one is
+    /// there before its first click. Not for the generic recipe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expect: Vec<String>,
     /// What the page shows when it worked.
     pub success: String,
     /// What to do or say if the steps can't be followed (added as a last step).
@@ -132,6 +146,8 @@ struct RecipeFile {
     name: String,
     #[serde(default)]
     site: Option<String>,
+    #[serde(default)]
+    also_on: Vec<String>,
     serves: Vec<Serves>,
     status: Status,
     #[serde(default)]
@@ -150,6 +166,10 @@ pub struct Recipe {
     /// Registrable domain (none for the generic recipe).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// Other registrable domains its pages may move to (Microsoft's account
+    /// pages also live on live.com).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<String>,
     /// Item kinds it is for.
     pub serves: Vec<Serves>,
     /// Draft or verified.
@@ -263,6 +283,22 @@ pub fn parse(id: &str, text: &str) -> Result<Recipe, String> {
         }
         (Some(_), false) => {}
     }
+    if generic && !f.also_on.is_empty() {
+        return Err(at("the generic recipe has no also_on".into()));
+    }
+    if f.also_on.len() > MAX_ALSO_ON {
+        return Err(at(format!("also_on: at most {MAX_ALSO_ON} domains")));
+    }
+    for (i, d) in f.also_on.iter().enumerate() {
+        if !is_query_safe_domain(d)
+            || f.site.as_deref() == Some(d.as_str())
+            || f.also_on[..i].contains(d)
+        {
+            return Err(at(format!(
+                "also_on: '{d}' must be a lowercase domain like example.com, other than site, listed once"
+            )));
+        }
+    }
     let mut serves = f.serves.clone();
     serves.sort_unstable();
     serves.dedup();
@@ -318,6 +354,31 @@ pub fn parse(id: &str, text: &str) -> Result<Recipe, String> {
         if !a.steps_any.is_empty() {
             check_steps(&format!("{what}.steps_any"), &a.steps_any, false).map_err(at)?;
         }
+        match (a.expect.len(), generic) {
+            (0, true) => {}
+            (_, true) => {
+                return Err(at(format!(
+                    "{what}.expect: the generic recipe can't know what a site's page shows"
+                )));
+            }
+            (n, false) if !(1..=MAX_EXPECT).contains(&n) => {
+                return Err(at(format!(
+                    "{what}.expect: 1 to {MAX_EXPECT} texts the page shows"
+                )));
+            }
+            (_, false) => {}
+        }
+        for (i, e) in a.expect.iter().enumerate() {
+            let what = format!("{what}.expect[{}]", i + 1);
+            check_text(&what, e, false).map_err(at)?;
+            if !EXPECT_CHARS.contains(&e.chars().count()) {
+                return Err(at(format!(
+                    "{what}: {} to {} characters",
+                    EXPECT_CHARS.start(),
+                    EXPECT_CHARS.end()
+                )));
+            }
+        }
         check_text(&format!("{what}.success"), &a.success, false).map_err(at)?;
         if let Some(fallback) = &a.fallback {
             check_text(&format!("{what}.fallback"), fallback, false).map_err(at)?;
@@ -327,6 +388,7 @@ pub fn parse(id: &str, text: &str) -> Result<Recipe, String> {
         id: id.to_string(),
         name: f.name,
         site: f.site,
+        also_on: f.also_on,
         serves: f.serves,
         status: f.status,
         last_verified: f.last_verified,
@@ -391,6 +453,13 @@ pub struct Card {
     pub action: &'static str,
     /// The page to open.
     pub url: String,
+    /// The only domains (and their subdomains) the agent may be on; leaving
+    /// them is a `wrong_page` stop.
+    pub stay_on: Vec<String>,
+    /// Texts the page shows (any one of them), checked before the first
+    /// click; none there is a `wrong_page` stop. Empty for the generic card.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub expect: Vec<String>,
     /// What to do there.
     pub steps: Vec<String>,
     /// What the page shows when it worked.
@@ -483,6 +552,10 @@ pub fn card(item: &Account, action: UserAction) -> Option<Card> {
         site: item.site.chars().take(100).collect(),
         action: action_name,
         url,
+        stay_on: std::iter::once(site.to_string())
+            .chain(recipe.also_on.iter().cloned())
+            .collect(),
+        expect: a.expect.clone(),
         steps,
         success: a.success.clone(),
         stop_if: STOPS.to_vec(),
@@ -510,6 +583,7 @@ agent_clicks = true
 [actions.logout]
 url = "https://account.example.com/security"
 steps = ["Sign out of every other session."]
+expect = ["Your sessions"]
 success = "Only this browser is listed."
 "#;
 
@@ -631,6 +705,95 @@ success = "Only this browser is listed."
         );
         let err = parse("Example", GOOD).expect_err("bad id");
         assert!(err.contains("file name"), "{err}");
+    }
+
+    #[test]
+    fn each_action_says_what_its_page_shows_and_where_it_may_go() {
+        let expect = "expect = [\"Your sessions\"]";
+        refused(expect, "", "1 to 3 texts");
+        refused(expect, "expect = []", "1 to 3 texts");
+        refused(
+            expect,
+            "expect = [\"a\", \"b\", \"c\", \"d\"]",
+            "1 to 3 texts",
+        );
+        refused(expect, "expect = [\"ab\"]", "3 to 60 characters");
+        refused(
+            expect,
+            &format!("expect = [\"{}\"]", "x".repeat(61)),
+            "3 to 60",
+        );
+        refused(expect, "expect = [\"See https://evil.test\"]", "no links");
+        refused(expect, "expect = [\"{name}\"]", "isn't allowed here");
+        let r = with(
+            "serves = [\"site\"]",
+            "also_on = [\"example.net\"]\nserves = [\"site\"]",
+        )
+        .expect("another domain of the site");
+        assert_eq!(r.also_on, ["example.net"]);
+        let also = "serves = [\"site\"]";
+        refused(
+            also,
+            "also_on = [\"https://evil.test\"]\nserves = [\"site\"]",
+            "lowercase domain",
+        );
+        refused(
+            also,
+            "also_on = [\"example.com\"]\nserves = [\"site\"]",
+            "other than site",
+        );
+        refused(
+            also,
+            "also_on = [\"a.test\", \"b.test\", \"c.test\", \"d.test\"]\nserves = [\"site\"]",
+            "at most 3",
+        );
+        // The generic recipe can't know a site's page, or its other domains.
+        let generic = include_str!("../data/recipes/generic.toml");
+        let err = parse(
+            GENERIC,
+            &generic.replacen("success = ", "expect = [\"Settings\"]\nsuccess = ", 1),
+        )
+        .expect_err("generic expect");
+        assert!(err.contains("can't know"), "{err}");
+    }
+
+    #[test]
+    fn cards_carry_the_domains_and_texts_of_their_page() {
+        let mut item = Account {
+            id: "acc_0123456789ab".into(),
+            site: "Example Shop".into(),
+            domain: Some("shop.example".into()),
+            kind: AccountType::Account,
+            label: None,
+            provider: None,
+            signed_in_with: None,
+            on_page: None,
+            confidence: 90,
+            first_seen: None,
+            last_seen: None,
+            evidence: BTreeMap::new(),
+            status: "new".into(),
+            breaches: Vec::new(),
+            news: Vec::new(),
+            recommendation: None,
+        };
+        let c = card(&item, UserAction::Logout).expect("card");
+        assert_eq!(
+            (c.recipe, c.stay_on.as_slice()),
+            (GENERIC, &["shop.example".to_string()][..])
+        );
+        assert!(c.expect.is_empty());
+        assert_eq!(c.stop_if.last(), Some(&"wrong_page"));
+        item.kind = AccountType::ThirdPartyApp;
+        item.provider = Some("microsoft".into());
+        item.label = Some("Example Planner".into());
+        let c = card(&item, UserAction::Revoke).expect("card");
+        assert_eq!(c.recipe, "microsoft-apps");
+        assert_eq!(c.stay_on, ["microsoft.com", "live.com"]);
+        assert_eq!(
+            c.expect,
+            get("microsoft-apps").expect("recipe").actions["revoke"].expect
+        );
     }
 
     #[test]

@@ -146,7 +146,7 @@
     "browser_act": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "phase", "do", "item", "site", "action", "url", "steps", "success", "stop_if", "agent_clicks", "results", "report_with"],
+      "required": ["schema", "phase", "do", "item", "site", "action", "url", "stay_on", "steps", "success", "stop_if", "agent_clicks", "results", "report_with"],
       "properties": {
         "schema": true, "phase": true, "say": true,
         "do": { "const": "browser_act" },
@@ -154,6 +154,21 @@
         "site": { "type": "string", "minLength": 1, "maxLength": 100 },
         "action": { "enum": ["logout", "revoke", "delete"] },
         "url": { "$ref": "#/$defs/https_url" },
+        "stay_on": {
+          "description": "The only registrable domains (and their subdomains) the agent may be on while doing the card. Anywhere else is a wrong_page stop.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", "maxLength": 253 }
+        },
+        "expect": {
+          "description": "Texts the page shows. Before its first click the agent checks that at least one is on the page; none is a wrong_page stop.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": { "type": "string", "minLength": 3, "maxLength": 60 }
+        },
         "steps": {
           "type": "array",
           "minItems": 1,
@@ -165,7 +180,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "enum": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"] }
+          "items": { "enum": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning", "wrong_page"] }
         },
         "agent_clicks": { "type": "boolean" },
         "results": {

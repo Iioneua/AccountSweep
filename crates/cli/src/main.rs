@@ -937,6 +937,9 @@ fn human_recipe(r: &recipes::Recipe) -> String {
     if let Some(site) = &r.site {
         s.push_str(&format!("  site        {site}\n"));
     }
+    if !r.also_on.is_empty() {
+        s.push_str(&format!("  also on     {}\n", r.also_on.join(", ")));
+    }
     let serves: Vec<&str> = r
         .serves
         .iter()
@@ -960,6 +963,10 @@ fn human_recipe(r: &recipes::Recipe) -> String {
             "\n{name}: {}\n",
             a.url.as_deref().unwrap_or("(the item's site)")
         ));
+        if !a.expect.is_empty() {
+            let shown: Vec<String> = a.expect.iter().map(|e| format!("\"{e}\"")).collect();
+            s.push_str(&format!("  page shows  {}\n", shown.join(" or ")));
+        }
         for (i, step) in a.steps.iter().enumerate() {
             s.push_str(&format!("  {}. {step}\n", i + 1));
         }

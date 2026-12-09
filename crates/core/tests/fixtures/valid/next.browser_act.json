@@ -6,6 +6,12 @@
   "site": "Example Notes",
   "action": "revoke",
   "url": "https://notes.example/account/security",
+  "stay_on": [
+    "notes.example"
+  ],
+  "expect": [
+    "Connected apps"
+  ],
   "steps": [
     "Open 'Connected apps'.",
     "Click 'Remove' next to the approved app."
@@ -16,7 +22,8 @@
     "two_factor",
     "captcha",
     "different_account",
-    "unexpected_warning"
+    "unexpected_warning",
+    "wrong_page"
   ],
   "agent_clicks": true,
   "results": [

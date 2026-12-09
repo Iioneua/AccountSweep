@@ -18,5 +18,6 @@ steps_any = [
     "Show the user the list of apps and services connected to their Google Account; don't remove anything yet.",
     "Remove only the ones the user names: open each and choose the option that removes its access, then confirm.",
 ]
+expect = ["connections to third-party apps", "Third-party apps & services"]
 success = "The app is no longer listed among the Google Account's connections."
 fallback = "If the app isn't listed, its access was already removed: say so and report it as done."

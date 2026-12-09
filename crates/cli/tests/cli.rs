@@ -699,7 +699,7 @@ fn recipes_are_listed_shown_and_checked() {
     std::fs::create_dir_all(&s.home.0).expect("dir");
     std::fs::write(
         &good,
-        "name = \"Example\"\nsite = \"example.com\"\nserves = [\"site\"]\nstatus = \"draft\"\nagent_clicks = true\n\n[actions.logout]\nurl = \"https://example.com/security\"\nsteps = [\"Sign out of every other session.\"]\nsuccess = \"Only this browser is listed.\"\n",
+        "name = \"Example\"\nsite = \"example.com\"\nserves = [\"site\"]\nstatus = \"draft\"\nagent_clicks = true\n\n[actions.logout]\nurl = \"https://example.com/security\"\nsteps = [\"Sign out of every other session.\"]\nexpect = [\"Your sessions\"]\nsuccess = \"Only this browser is listed.\"\n",
     )
     .expect("writes");
     let ok = s.call(&["recipes", "validate", good.to_str().expect("path")], None);

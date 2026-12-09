@@ -47,7 +47,7 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": { "enum": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"] }
+      "items": { "enum": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning", "wrong_page"] }
     },
     "action": {
       "type": "object",

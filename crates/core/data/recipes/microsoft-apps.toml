@@ -2,6 +2,7 @@
 
 name = "Microsoft account: apps and services"
 site = "microsoft.com"
+also_on = ["live.com"]
 serves = ["connected_apps"]
 status = "draft"
 agent_clicks = true
@@ -16,5 +17,6 @@ steps_any = [
     "Show the user the list of apps and services that can access their Microsoft account; don't remove anything yet.",
     "Remove only the ones the user names: choose \"Remove these permissions\" for each, then confirm.",
 ]
+expect = ["can access your data", "Apps and services"]
 success = "The app is no longer listed among those that can access the Microsoft account."
 fallback = "If the app isn't listed, its access was already removed: say so and report it as done."

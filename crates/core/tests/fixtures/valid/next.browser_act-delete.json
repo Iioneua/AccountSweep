@@ -6,6 +6,9 @@
   "site": "Example Shop",
   "action": "delete",
   "url": "https://shop.example/account/delete",
+  "stay_on": [
+    "notes.example"
+  ],
   "steps": [
     "Download your order history first.",
     "Follow the confirmation. The final click is yours."
