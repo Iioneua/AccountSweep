@@ -223,9 +223,9 @@ accountsweep purge                           # delete DB, config, keychain entri
 ## 8. Rules (code, not agent judgment)
 
 ### Gmail query pack (Basic)
-The tool owns the list of Gmail searches the agent runs (`connector_read`), so the agent never decides what to look for. It covers sign-ups, password resets, receipts and subscriptions, Google and Microsoft security alerts, "Sign in with Google/Apple/Facebook" confirmations, newsletter platforms, Gmail's Updates (notifications) and newsletters (Promotions, Forums, "unsubscribe"). Each query is capped (e.g. 100 results) to bound connector tokens. The query pack is a data file contributors can extend.
+The tool owns the list of Gmail searches the agent runs (`connector_read`), so the agent never decides what to look for. It covers sign-ups, password resets, receipts and subscriptions, Google and Microsoft security alerts, "Sign in with Google/Apple/Facebook" confirmations, account notices (a site's own "new sign-in" mail and updates to its terms or privacy policy, which only account holders get; D120), newsletter platforms, Gmail's Updates (notifications) and newsletters (Promotions, Forums, "unsubscribe"). Each query is capped (e.g. 100 results) to bound connector tokens. The query pack is a data file contributors can extend.
 
-**Discovery searches** (Updates, newsletters) run last, one at a time, with `-from:(…)` excluding sender domains already found, so each page shows new senders. While a round fills its cap and still finds new items, the tool hands the same search out again with the longer exclusion list, up to a per-query number of rounds. Senders that discovery searches already found are excluded first, since the same kind of search would return them again, then the other known senders, most frequent first. The exclusions fill the room left in one agent output (about 1,100 characters; never more than 1,300, and Gmail accepted 1,299 through Claude's connector). Only plain `[a-z0-9.-]` domains are ever put into a query. Searches that match message text ("Sign in with Google") leave out the Google and Microsoft alert senders, whose notices the alert searches already cover.
+**Discovery searches** (Updates, newsletters) run last, one at a time, with `-from:(…)` excluding sender domains already found, so each page shows new senders. While a round is full and still finds new items, the tool hands the same search out again with the longer exclusion list, up to a per-query number of rounds. A round counts as full from 3/4 of its cap, because the connector often returns fewer results than asked for although more match (32 of 40 on real mail; D121). Senders that discovery searches already found are excluded first, since the same kind of search would return them again, then the other known senders, most frequent first. The exclusions fill the room left in one agent output (about 1,100 characters; never more than 1,300, and Gmail accepted 1,299 through Claude's connector). Only plain `[a-z0-9.-]` domains are ever put into a query. Searches that match message text ("Sign in with Google") leave out the Google and Microsoft alert senders, whose notices the alert searches already cover.
 
 ### Grouping and classification
 - **Personal mail is ignored:** senders on a freemail list (gmail.com, outlook.com, …) are people, not services; their messages are never stored.
@@ -234,9 +234,10 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 - **Stored per email:** site, category, date (day only), registrable sender domain, and a SHA-256 hash of the message id for de-duplication. Never the subject, the sender address or the message id itself.
 - Sender domain → registrable domain via the PSL, then an alias table (e.g. `accounts.google.com` → Google; email-service relay domains → the brand from the display name).
 - **Site names:** a brand-name table first (`github.com` → GitHub), then the cleaned display name, then the domain's first label, capitalised (labels of up to three letters as acronyms). Connectors often give only the address, so the table matters. Mail domains are aliased to the site (`redditmail.com` → reddit.com).
+- **The searched mailbox's own account** (D122): Gmail is a Google account, so mail from Google's own services (Google One, Firebase, the family group, YouTube…) is one item named "Google (this Gmail account)", not a sign-up. Services worth their own item although they share the domain are picked by exact sender address (`googleone-noreply@google.com` → "Google One", a subscription); the address isn't stored. Both are configured in `senders.toml` (`[mailbox]`, `[[service]]`).
 - **Connected apps and sites:** a connected app whose name matches a site item ("OpenAI" ↔ openai.com) links to it. The site becomes an account (at least as confident as the app) and records `signed_in_with`. Both stay separate items: the app's access is revoked at the provider, the account is handled at the site.
 - Subject keyword categories:
-  - `welcome`, `verify` → `account`,
+  - `welcome`, `verify` → `account`; `notification` and `account_notice` → `account` unless payments make it a `subscription`,
   - `receipt`, `subscription` → `subscription`,
   - `security_alert` → `third_party_app` / `sign_in`,
   - bulk-only senders → `newsletter`.
@@ -261,6 +262,7 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 | Named connected app with no sign of use in 12 months, or none known | `revoke` | `APP_STALE` |
 | Provider alerts that name no app | `review` (open the connected-apps page) | `PROVIDER_ALERTS` |
 | Sign-in alert | `review` ("if it wasn't you, sign it out") | `SIGNIN_ALERT` |
+| The searched mailbox's own account (Gmail: the Google account) | `keep` ("the account being checked") | `MAILBOX_ACCOUNT` |
 | Account or subscription with no email in 36 months | `review` (consider delete) | `DORMANT` |
 | Otherwise | `keep` | `OK` |
 
