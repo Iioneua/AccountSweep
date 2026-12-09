@@ -59,11 +59,21 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a step: `gmail` (no Gmail connector) or `breaches` (the breach
-    /// catalog can't be downloaded).
+    /// Skip a step: `gmail` (no Gmail connector), `breaches` (the breach
+    /// catalog can't be downloaded) or `browser` (the agent has no browser
+    /// tools: you do each approved step yourself, guided).
     Skip {
-        /// Step to skip: `gmail` or `breaches`.
+        /// Step to skip: `gmail`, `breaches` or `browser`.
         source: String,
+    },
+    /// Record what happened to an approved step: `done_user_confirmed`,
+    /// `handed_to_user`, `failed` or `skipped` (`done_verified` is the
+    /// tool's own, after checking the page).
+    Mark {
+        /// Item id (from the step).
+        item: String,
+        /// What happened.
+        result: String,
     },
     /// Read data the agent collected (JSON on stdin).
     Ingest {
@@ -206,6 +216,7 @@ impl Command {
             Command::Next => "next",
             Command::Answer { .. } => "answer",
             Command::Skip { .. } => "skip",
+            Command::Mark { .. } => "mark",
             Command::Ingest { .. } => "ingest",
             Command::Breaches => "breaches",
             Command::News => "news",
@@ -410,6 +421,30 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 format!("Skipped {source}. Run `accountsweep next` to continue."),
                 &Recorded {
                     recorded: "skip",
+                    next: "accountsweep next --agent",
+                },
+            )
+        }
+        Command::Mark { item, result } => {
+            let store = open_store(cli)?;
+            let marked = flow::mark(&store, item, result, time::OffsetDateTime::now_utc())?;
+            #[derive(Serialize)]
+            struct MarkedOut<'a> {
+                #[serde(flatten)]
+                marked: &'a flow::Marked,
+                next: &'a str,
+            }
+            let mut human = format!(
+                "Recorded: {} → {}. Run `accountsweep next` to continue.",
+                marked.item, marked.result
+            );
+            if let Some(note) = marked.note {
+                human.push_str(&format!("\nNote: {note}"));
+            }
+            Output::same(
+                human,
+                &MarkedOut {
+                    marked: &marked,
                     next: "accountsweep next --agent",
                 },
             )
@@ -1192,21 +1227,47 @@ fn human_instruction(i: &Instruction) -> String {
             answer_with.join(" ")
         ),
         Step::AskUser {
-            key,
             input,
             options,
             say,
+            answer_with,
             ..
         } => {
             let hint = match input {
                 flow::InputKind::YesNo => "yes|no".to_string(),
+                flow::InputKind::Choice => options
+                    .iter()
+                    .map(|o| o.value)
+                    .collect::<Vec<_>>()
+                    .join("|"),
                 _ => options
                     .iter()
                     .map(|o| o.value)
                     .collect::<Vec<_>>()
                     .join(","),
             };
-            format!("{say}\n\nAnswer with: accountsweep answer {key} <{hint}>")
+            format!("{say}\n\nAnswer with: {} <{hint}>", answer_with.join(" "))
+        }
+        Step::BrowserAct { card, say } => {
+            let steps: Vec<String> = card
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("  {}. {s}", i + 1))
+                .collect();
+            format!(
+                "{say}\n\nYour AI agent opens {} in your browser{}:\n{}\nIt worked if: {}\nThen: {} <{}>",
+                card.url,
+                if card.agent_clicks {
+                    " and does this"
+                } else {
+                    ", and you do this"
+                },
+                steps.join("\n"),
+                card.success,
+                card.report_with.join(" "),
+                card.results.join("|")
+            )
         }
         Step::ConnectorRead { queries, .. } => format!(
             "Next step: your AI agent searches your Gmail with its connector ({} searches) and passes the results to `accountsweep ingest`.\nAsk your agent to continue the sweep, or run `accountsweep skip gmail` to skip Gmail.",

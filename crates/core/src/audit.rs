@@ -52,6 +52,8 @@ pub enum Event {
     NothingChosen,
     /// Every choice was forgotten (`approve --reset`).
     ChoicesReset,
+    /// What happened to an approved step (item + action; detail: the result).
+    ResultMarked,
 }
 
 impl Event {
@@ -69,6 +71,7 @@ impl Event {
             Event::PlanDeclined => "plan_declined",
             Event::NothingChosen => "nothing_chosen",
             Event::ChoicesReset => "choices_reset",
+            Event::ResultMarked => "result_marked",
         }
     }
 }

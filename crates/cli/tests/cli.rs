@@ -29,6 +29,12 @@ const DISCOVERY_BUDGET_BYTES: usize = 10 * 1024;
 /// own connectors and anything the user asks for on the side, such as `list`.
 const SWEEP_BUDGET_BYTES: usize = 16 * 1024;
 
+/// One approved step's instruction (a card, or its guided step), D129.
+const CARD_BUDGET_BYTES: usize = 1200;
+
+/// One approved step's instruction plus its `mark` reply, D129.
+const ITEM_BUDGET_BYTES: usize = 1400;
+
 struct TempHome(PathBuf);
 
 impl TempHome {
@@ -296,6 +302,60 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     confirm.push("yes".into());
     let args: Vec<&str> = confirm[1..].iter().map(String::as_str).collect();
     assert_eq!(s.call(&args, None)["ok"], true);
+    let before_acting = s.bytes;
+
+    // Acting, one approved step at a time, each answered with `mark`. Its
+    // cost is budgeted per item (D129), not in the sweep's budget.
+    // 1) Example Shop has no recipe: the generic card; the agent opens the
+    //    page and the user clicks.
+    let (card, card_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(card["phase"], "act");
+    assert_eq!(card["do"], "browser_act", "{card}");
+    assert_eq!(card["url"], "https://shop.example/");
+    assert_eq!(card["agent_clicks"], false);
+    assert!(
+        card["say"]
+            .as_str()
+            .expect("say")
+            .starts_with("Step 1 of 2: log out of Example Shop everywhere"),
+        "{card}"
+    );
+    let mut report_with: Vec<String> =
+        serde_json::from_value(card["report_with"].clone()).expect("argv");
+    report_with.push("done_user_confirmed".into());
+    let args: Vec<&str> = report_with[1..].iter().map(String::as_str).collect();
+    let (marked, mark_bytes) = s.call_aside(&args, None);
+    assert_eq!(marked["data"]["result"], "done_user_confirmed", "{marked}");
+    assert!(card_bytes <= CARD_BUDGET_BYTES, "card: {card_bytes} bytes");
+    assert!(
+        card_bytes + mark_bytes <= ITEM_BUDGET_BYTES,
+        "card + mark: {} bytes",
+        card_bytes + mark_bytes
+    );
+    // 2) The game is known only by name: no page to open, so the user does
+    //    it, guided, and their answer goes to `mark`.
+    let (step, step_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(step["do"], "ask_user", "{step}");
+    assert_eq!(
+        (step["phase"].as_str(), step["key"].as_str()),
+        (Some("act"), Some("act"))
+    );
+    assert!(
+        step["say"]
+            .as_str()
+            .expect("say")
+            .contains("I don't know this site's address"),
+        "{step}"
+    );
+    let mut answer: Vec<String> =
+        serde_json::from_value(step["answer_with"].clone()).expect("argv");
+    assert_eq!(answer[1], "mark");
+    answer.push("skipped".into());
+    let args: Vec<&str> = answer[1..].iter().map(String::as_str).collect();
+    let (marked, mark_bytes) = s.call_aside(&args, None);
+    assert_eq!(marked["data"]["result"], "skipped", "{marked}");
+    assert!(step_bytes + mark_bytes <= ITEM_BUDGET_BYTES);
+    assert_eq!(s.bytes, before_acting);
 
     // The report: saved as a web page in the data folder. The agent gets
     // its path and counts, never the account list.
@@ -318,7 +378,7 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(i["do"], "done");
     let say = i["say"].as_str().expect("say");
     assert!(
-        say.contains("You approved: log out of 1, delete 1."),
+        say.contains("Of the 2 steps you approved: 1 done, 1 skipped."),
         "{say}"
     );
     assert!(

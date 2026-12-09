@@ -25,7 +25,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -171,6 +171,21 @@ BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 
 CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+";
+
+/// What happened to each approved step (`accountsweep mark`), bound to the
+/// approval it belongs to: a new approval starts with no results, and old
+/// results stay for the record.
+const MIGRATION_8: &str = "
+CREATE TABLE action_results (
+    account_id  TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    action      TEXT NOT NULL CHECK (action IN ('logout', 'revoke', 'delete')),
+    result      TEXT NOT NULL CHECK (result IN
+        ('done_verified', 'done_user_confirmed', 'handed_to_user', 'failed', 'skipped')),
+    marked_at   TEXT NOT NULL,
+    PRIMARY KEY (account_id, approved_at)
+) STRICT;
 ";
 
 /// `meta` key: when the breach catalog was downloaded (RFC 3339).
@@ -338,6 +353,7 @@ impl Store {
             (5, MIGRATION_5),
             (6, MIGRATION_6),
             (7, MIGRATION_7),
+            (8, MIGRATION_8),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -346,7 +362,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 7, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 8, "add the new migration above");
         Ok(())
     }
 
@@ -730,6 +746,55 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Record what happened to one approved step (replacing an earlier
+    /// result for the same approval), and log it in the same transaction.
+    pub fn record_result(
+        &self,
+        account_id: &str,
+        action: &str,
+        approved_at: &str,
+        result: &str,
+        now: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO action_results (account_id, approved_at, action, result, marked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, approved_at) DO UPDATE SET
+                 action = excluded.action, result = excluded.result, marked_at = excluded.marked_at",
+            params![account_id, approved_at, action, result, now],
+        )?;
+        audit::append(
+            &tx,
+            now,
+            &[NewEntry {
+                item: Some(account_id),
+                action: Some(action),
+                detail: Some(result),
+                ..NewEntry::event(Event::ResultMarked)
+            }],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The result recorded for one approved step: (result, when).
+    pub fn result_of(
+        &self,
+        account_id: &str,
+        approved_at: &str,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT result, marked_at FROM action_results
+                 WHERE account_id = ?1 AND approved_at = ?2",
+                params![account_id, approved_at],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Append entries to the audit log, at the current time.

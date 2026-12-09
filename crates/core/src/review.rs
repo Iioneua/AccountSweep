@@ -505,7 +505,7 @@ pub fn step_text(a: &Account, action: UserAction) -> String {
 /// The read-back the user confirms, at most `max_chars` characters: as many
 /// steps as fit, then "and N more".
 pub fn read_back(steps: &[(&Account, UserAction)], max_chars: usize) -> String {
-    let tail = " Approve this plan? Nothing happens without your yes; acting on it comes in a later version of AccountSweep, and an approval is kept for 24 hours.";
+    let tail = " Approve this plan? Nothing happens without your yes. Then we go through it one step at a time, and you can stop or skip at any step; an approval is kept for 24 hours.";
     let numbered: Vec<String> = steps
         .iter()
         .enumerate()

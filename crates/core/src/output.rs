@@ -46,6 +46,9 @@ pub enum ErrorCode {
     ListChanged,
     /// `log --verify` found the audit log changed, cut short or replaced.
     AuditLogBroken,
+    /// `mark` names an item with no current approval: nothing may be done
+    /// to it (approvals last 24 hours).
+    NotApproved,
     /// An unexpected internal failure.
     Internal,
 }
@@ -68,6 +71,7 @@ impl ErrorCode {
             ErrorCode::Network => "NETWORK",
             ErrorCode::ListChanged => "LIST_CHANGED",
             ErrorCode::AuditLogBroken => "AUDIT_LOG_BROKEN",
+            ErrorCode::NotApproved => "NOT_APPROVED",
             ErrorCode::Internal => "INTERNAL",
         }
     }
@@ -181,6 +185,7 @@ mod tests {
             ErrorCode::Network,
             ErrorCode::ListChanged,
             ErrorCode::AuditLogBroken,
+            ErrorCode::NotApproved,
             ErrorCode::Internal,
         ];
         for code in all {

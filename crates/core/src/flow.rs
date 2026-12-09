@@ -5,7 +5,8 @@
 //! Answers, ingests and skips are what move the sweep forward.
 //!
 //! So far: consent → sources → Gmail discovery → breach check → review
-//! (numbered list with suggestions) → approval (read-back + yes) → summary.
+//! (numbered list with suggestions) → approval (read-back + yes) → act (one
+//! card per approved step, each answered with `mark`) → report → summary.
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -16,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::model::Account;
 use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::recipes::{self, Card};
 use crate::report;
 use crate::review::{
     self, APPROVAL_MAX_AGE, MAX_PAGE_ITEMS, Reply, ReviewList, UserAction, read_back, reply_help,
@@ -33,6 +35,11 @@ pub const SOURCES_KEY: &str = "sources";
 pub const GMAIL_SKIPPED_KEY: &str = "gmail_skipped";
 /// Answer key recorded when the user skips the breach check.
 pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
+/// Answer key recorded when the agent has no browser tools (D123): every
+/// approved step becomes one the user does, guided.
+pub const BROWSER_SKIPPED_KEY: &str = "browser_skipped";
+/// Key of a guided step's question (answered with `accountsweep mark`).
+pub const ACT_KEY: &str = "act";
 /// Answer key for the opt-in news check (yes/no). The sweep doesn't ask
 /// it (D119): the user answers it to run `accountsweep news`.
 pub const NEWS_KEY: &str = "news";
@@ -77,6 +84,8 @@ pub enum Phase {
     Review,
     /// The read-back: the user confirms their choice.
     Approve,
+    /// The approved steps, one at a time.
+    Act,
     /// Final report.
     Report,
 }
@@ -167,6 +176,14 @@ pub enum Step {
         /// Short guidance for the agent.
         say: String,
     },
+    /// Do one approved step in the user's browser (an action card).
+    BrowserAct {
+        /// The card: page, steps, stops, how to report the result.
+        #[serde(flatten)]
+        card: Card,
+        /// What this step is, for the user.
+        say: String,
+    },
     /// The sweep is complete; relay the summary.
     Done {
         /// Summary for the user.
@@ -200,6 +217,7 @@ impl Instruction {
             Step::Run { say, .. }
             | Step::AskUser { say, .. }
             | Step::ConnectorRead { say, .. }
+            | Step::BrowserAct { say, .. }
             | Step::Done { say } => say,
         }
     }
@@ -556,11 +574,23 @@ fn review_step(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
             ))
         }
         ReviewState::Approved(choices) => {
-            let decided = choices
+            if let Some(step) = act_step(store, &list, &choices)? {
+                return Ok(step);
+            }
+            // The report follows the last decision or result.
+            let mut times: Vec<String> = choices
                 .iter()
-                .filter_map(|c| c.approved_at.as_deref())
+                .filter_map(|c| c.approved_at.clone())
+                .collect();
+            for c in &choices {
+                if let Some(at) = c.approved_at.as_deref() {
+                    times.extend(store.result_of(&c.account_id, at)?.map(|(_, t)| t));
+                }
+            }
+            let decided = times
+                .iter()
                 .max_by_key(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
-            if let Some(step) = report_step(store, decided)? {
+            if let Some(step) = report_step(store, decided.map(String::as_str))? {
                 return Ok(step);
             }
             Ok(Instruction::new(
@@ -569,7 +599,7 @@ fn review_step(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
                     say: format!(
                         "{} {}{}",
                         findings_text(store, &s)?,
-                        approved_text(&resolve(&list, &choices)),
+                        results_text(store, &choices)?,
                         saved_text(store)?
                     ),
                 },
@@ -605,24 +635,225 @@ fn resolve<'a>(list: &'a ReviewList, choices: &[StoredChoice]) -> Vec<(&'a Accou
         .collect()
 }
 
-/// "You approved: log out of 1, revoke 2, delete 1. ..."
-fn approved_text(steps: &[(&Account, UserAction)]) -> String {
-    let count = |action: UserAction| steps.iter().filter(|(_, a)| *a == action).count();
-    let parts: Vec<String> = [
-        (UserAction::Logout, "log out of"),
-        (UserAction::Revoke, "revoke"),
-        (UserAction::Delete, "delete"),
-    ]
-    .into_iter()
-    .filter_map(|(action, verb)| match count(action) {
-        0 => None,
-        n => Some(format!("{verb} {n}")),
-    })
-    .collect();
-    format!(
-        "You approved: {}. Acting on approvals comes in a later version of AccountSweep; until then you can do them yourself (`accountsweep explain <id>` says why). Approvals are kept for 24 hours; `accountsweep approve --reset` starts the review again.",
+/// The answers to a guided step; `mark` records the chosen one.
+const ACT_CHOICES: [Choice; 3] = [
+    Choice {
+        value: "done_user_confirmed",
+        label: "Done",
+    },
+    Choice {
+        value: "failed",
+        label: "I couldn't do it",
+    },
+    Choice {
+        value: "skipped",
+        label: "Skip it",
+    },
+];
+
+/// Added to a card from a recipe nobody has followed on a real account yet.
+const DRAFT_NOTE: &str = " These steps are a draft: if the page looks different, follow their intent and stop at anything unexpected.";
+
+/// The first approved step without a result, in the order the user chose.
+fn act_step(
+    store: &Store,
+    list: &ReviewList,
+    choices: &[StoredChoice],
+) -> Result<Option<Instruction>> {
+    let browser = store.answer(BROWSER_SKIPPED_KEY)?.is_none();
+    for (i, c) in choices.iter().enumerate() {
+        let Some(at) = c.approved_at.as_deref() else {
+            continue;
+        };
+        if store.result_of(&c.account_id, at)?.is_some() {
+            continue;
+        }
+        let item = list.items.iter().find(|a| a.id == c.account_id);
+        if let (Some(item), Some(action)) = (item, UserAction::parse(&c.action)) {
+            return Ok(Some(act_instruction(
+                item,
+                action,
+                i + 1,
+                choices.len(),
+                browser,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Approved step `n` of `total`: an action card for the agent's browser,
+/// or, without a browser (D123) or a page to open, a step the user does
+/// themselves, guided, answered with `accountsweep mark`. Cards the agent
+/// may not click (`delete`, sites without a recipe) still go to the
+/// browser: the agent opens the page and guides, the user clicks.
+pub fn act_instruction(
+    item: &Account,
+    action: UserAction,
+    n: usize,
+    total: usize,
+    browser: bool,
+) -> Instruction {
+    // The name as the card shows it: cleaned and short, so the step stays
+    // within its budget (D129) whatever an email called the app or device.
+    let mut shown = item.clone();
+    shown.label = item.label.as_deref().and_then(recipes::short_name);
+    let head = format!(
+        "Step {n} of {total}: {}.",
+        review::step_text(&shown, action)
+    );
+    let guided = |say: String| {
+        Instruction::new(
+            Phase::Act,
+            Step::AskUser {
+                key: ACT_KEY,
+                say,
+                input: InputKind::Choice,
+                options: ACT_CHOICES.to_vec(),
+                answer_with: cmd(&["mark", &item.id]),
+            },
+        )
+    };
+    match recipes::card(item, action) {
+        Some(card) if browser => {
+            let draft =
+                recipes::get(card.recipe).is_some_and(|r| r.status == recipes::Status::Draft);
+            let say = format!(
+                "{head}{}{}",
+                if card.agent_clicks {
+                    ""
+                } else {
+                    " I'll open the page and guide you; you make the clicks."
+                },
+                if draft { DRAFT_NOTE } else { "" }
+            );
+            Instruction::new(Phase::Act, Step::BrowserAct { card, say })
+        }
+        Some(card) => {
+            let steps: Vec<String> = card
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}. {s}", i + 1))
+                .collect();
+            guided(format!(
+                "{head} Open {} and:\n{}\nIt worked if: {}\nSay when it's done, if you couldn't do it, or to skip it.",
+                card.url,
+                steps.join("\n"),
+                card.success
+            ))
+        }
+        None => guided(format!(
+            "{head} I don't know this site's address, so I can't open it. If you know where you signed up, do it there yourself.\nSay when it's done, if you couldn't do it, or to skip it."
+        )),
+    }
+}
+
+/// "Of the 3 steps you approved: 2 done, 1 skipped. ..."
+fn results_text(store: &Store, choices: &[StoredChoice]) -> Result<String> {
+    let mut count = std::collections::BTreeMap::<String, usize>::new();
+    for c in choices {
+        if let Some(at) = c.approved_at.as_deref()
+            && let Some((result, _)) = store.result_of(&c.account_id, at)?
+        {
+            *count.entry(result).or_default() += 1;
+        }
+    }
+    let n = |k: &str| count.get(k).copied().unwrap_or(0);
+    let verified = n("done_verified");
+    let done = verified + n("done_user_confirmed");
+    let mut parts = Vec::new();
+    if done > 0 {
+        parts.push(match verified {
+            0 => format!("{done} done"),
+            v => format!("{done} done ({v} checked on the page)"),
+        });
+    }
+    for (key, text) in [
+        ("handed_to_user", "left for you to finish"),
+        ("failed", "couldn't be done"),
+        ("skipped", "skipped"),
+    ] {
+        if n(key) > 0 {
+            parts.push(format!("{} {text}", n(key)));
+        }
+    }
+    let total = choices.len();
+    Ok(format!(
+        "Of the {total} step{} you approved: {}. `accountsweep log` lists what was done; `accountsweep approve --reset` starts the review again.",
+        if total == 1 { "" } else { "s" },
         parts.join(", ")
-    )
+    ))
+}
+
+/// What `accountsweep mark` recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Marked {
+    /// The item.
+    pub item: String,
+    /// The approved action.
+    pub action: String,
+    /// The result stored.
+    pub result: String,
+    /// Why the stored result differs from the one given, if it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// Record what happened to an approved step (`accountsweep mark`). Only
+/// items with a current approval can be marked; `done_verified` is the
+/// tool's to give (it compares the page before and after), so an agent's
+/// claim of it is stored as `done_user_confirmed`.
+pub fn mark(store: &Store, item: &str, result: &str, now: OffsetDateTime) -> Result<Marked> {
+    if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
+        return Err(Error::coded(
+            ErrorCode::ConsentRequired,
+            "ask for consent first (run `accountsweep next --agent`)",
+        ));
+    }
+    let result = result.trim().to_ascii_lowercase();
+    if !recipes::RESULTS.contains(&result.as_str()) {
+        return Err(Error::coded(
+            ErrorCode::InvalidAnswer,
+            format!(
+                "unknown result '{result}': use one of {}",
+                recipes::RESULTS.join(", ")
+            ),
+        ));
+    }
+    let approved = match review_state(store, now)? {
+        ReviewState::Approved(choices) => choices,
+        _ => Vec::new(),
+    };
+    let Some((choice, approved_at)) = approved
+        .iter()
+        .find(|c| c.account_id == item)
+        .and_then(|c| Some((c, c.approved_at.as_deref()?)))
+    else {
+        return Err(Error::coded(
+            ErrorCode::NotApproved,
+            format!(
+                "'{item}' has no approved step (approvals last 24 hours), so nothing may be done to it. Run `accountsweep next --agent`."
+            ),
+        ));
+    };
+    let (stored, note) = if result == "done_verified" {
+        (
+            "done_user_confirmed",
+            Some(
+                "Stored as done_user_confirmed: only the tool's own check of the page marks a step verified.",
+            ),
+        )
+    } else {
+        (result.as_str(), None)
+    };
+    store.record_result(item, &choice.action, approved_at, stored, &timestamp(now))?;
+    Ok(Marked {
+        item: item.to_string(),
+        action: choice.action.clone(),
+        result: stored.to_string(),
+        note,
+    })
 }
 
 /// The page the review shows now: the stored offset, or the first page if
@@ -1011,10 +1242,11 @@ pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
         "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes")?,
         "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes")?,
+        "browser" => store.set_answer(BROWSER_SKIPPED_KEY, "yes")?,
         other => {
             return Err(Error::coded(
                 ErrorCode::InvalidAnswer,
-                format!("unknown step '{other}'. Supported: gmail, breaches"),
+                format!("unknown step '{other}'. Supported: gmail, breaches, browser"),
             ));
         }
     }

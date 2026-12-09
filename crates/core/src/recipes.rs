@@ -421,6 +421,13 @@ fn provider_site(provider: &str) -> Option<&'static str> {
 /// digits, spaces and a little punctuation, at most [`MAX_NAME_CHARS`],
 /// in double quotes. `None` if nothing is left.
 fn quoted_name(label: &str) -> Option<String> {
+    short_name(label).map(|name| format!("\"{name}\""))
+}
+
+/// A name from an email as cards show it: letters, digits, spaces and a
+/// little punctuation, at most [`MAX_NAME_CHARS`]. `None` if nothing is
+/// left.
+pub fn short_name(label: &str) -> Option<String> {
     let cleaned: String = label
         .chars()
         .map(|c| {
@@ -434,7 +441,7 @@ fn quoted_name(label: &str) -> Option<String> {
     let words = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = words.chars().take(MAX_NAME_CHARS).collect();
     let short = short.trim();
-    (!short.is_empty()).then(|| format!("\"{short}\""))
+    (!short.is_empty()).then(|| short.to_string())
 }
 
 /// The card for doing `action` on `item`, or `None` when there is nothing

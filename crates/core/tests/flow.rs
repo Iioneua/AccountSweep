@@ -439,8 +439,31 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
     let approved = store.choices("approved").expect("read");
     let actions: Vec<&str> = approved.iter().map(|c| c.action.as_str()).collect();
     assert_eq!(actions, ["logout", "revoke", "revoke"]);
-    // Then the report is saved, and the sweep ends with what was approved
-    // and where the report is.
+    // Then each approved step, in order, each answered with `mark`.
+    for (n, result) in ["done_verified", "handed_to_user", "failed"]
+        .into_iter()
+        .enumerate()
+    {
+        let i = flow::next_at(&store, at(2)).expect("next");
+        assert_valid_instruction(&i);
+        assert_eq!(i.phase, Phase::Act);
+        let Step::BrowserAct { card, say } = &i.step else {
+            panic!("expected a card: {i:?}")
+        };
+        assert!(say.starts_with(&format!("Step {} of 3: ", n + 1)), "{say}");
+        assert_eq!(card.item, approved[n].account_id);
+        let marked = flow::mark(&store, &card.item, result, at(2)).expect("mark");
+        // Only the tool's own check of the page makes a step verified.
+        let expected = if result == "done_verified" {
+            "done_user_confirmed"
+        } else {
+            result
+        };
+        assert_eq!(marked.result, expected);
+        assert_eq!(marked.note.is_some(), result == "done_verified");
+    }
+    // Then the report is saved, and the sweep ends with what was done and
+    // where the report is.
     let i = flow::next_at(&store, at(2)).expect("next");
     assert_valid_instruction(&i);
     assert_eq!(i.phase, Phase::Report);
@@ -453,7 +476,9 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
     assert_valid_instruction(&i);
     assert!(matches!(i.step, Step::Done { .. }));
     assert!(
-        i.say().contains("You approved: log out of 1, revoke 2."),
+        i.say().contains(
+            "Of the 3 steps you approved: 1 done, 1 left for you to finish, 1 couldn't be done."
+        ),
         "{}",
         i.say()
     );
@@ -472,6 +497,117 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
 
     // Approvals expire after 24 hours: the review comes back.
     review_page(&store, at(26));
+}
+
+/// One approved step's instruction, a card or its guided step (D129).
+const ACT_STEP_BUDGET_BYTES: usize = 1200;
+
+#[test]
+fn only_approved_steps_can_be_marked_and_only_with_known_results() {
+    let (_home, store) = reviewing("mark");
+    let (_, token) = review_page(&store, at(0));
+    let shop = item_named(&store, "Example Shop");
+    let game = item_named(&store, "Example Game");
+
+    // Nothing approved yet.
+    let err = flow::mark(&store, &shop.id, "skipped", at(0)).expect_err("not approved");
+    assert_eq!(err.code(), ErrorCode::NotApproved);
+
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(0)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    let first = &approved[0];
+
+    // An item outside the plan, an unknown result.
+    assert!(approved.len() > 1 && approved.iter().all(|c| c.account_id != game.id));
+    let err = flow::mark(&store, &game.id, "skipped", at(0)).expect_err("not in plan");
+    assert_eq!(err.code(), ErrorCode::NotApproved);
+    let err = flow::mark(&store, &first.account_id, "deleted", at(0)).expect_err("unknown");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+    assert!(err.to_string().contains("done_verified"), "{err}");
+
+    // A claimed verification is stored as the user's confirmation, and
+    // the audit log records it against the item.
+    let marked = flow::mark(&store, &first.account_id, " DONE_VERIFIED ", at(1)).expect("marks");
+    assert_eq!(marked.result, "done_user_confirmed");
+    assert!(marked.note.is_some());
+    let last = audit_events(&store).pop().expect("logged");
+    assert_eq!(
+        last,
+        (
+            "result_marked".to_string(),
+            Some(first.account_id.clone()),
+            Some(first.action.clone()),
+            Some("done_user_confirmed".to_string())
+        )
+    );
+    assert!(store.verify_audit_log().expect("verifies").intact);
+
+    // The next step is the next approved item.
+    let i = flow::next_at(&store, at(1)).expect("next");
+    assert_eq!(i.phase, Phase::Act);
+    assert!(i.say().starts_with("Step 2 of "), "{}", i.say());
+
+    // Approvals last 24 hours: after that, nothing can be marked.
+    let err = flow::mark(&store, &first.account_id, "skipped", at(25)).expect_err("expired");
+    assert_eq!(err.code(), ErrorCode::NotApproved);
+
+    // Without consent, nothing at all.
+    flow::withdraw_consent(&store).expect("withdraws");
+    let err = flow::mark(&store, &first.account_id, "skipped", at(1)).expect_err("no consent");
+    assert_eq!(err.code(), ErrorCode::ConsentRequired);
+}
+
+#[test]
+fn without_a_browser_each_card_becomes_a_guided_step() {
+    let (_home, store) = reviewing("guided");
+    let (_, token) = review_page(&store, at(0));
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(0)).expect("yes");
+
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(matches!(i.step, Step::BrowserAct { .. }), "{i:?}");
+
+    flow::skip(&store, "browser").expect("skips");
+    let err = flow::skip(&store, "camera").expect_err("unknown");
+    assert!(
+        err.to_string().contains("gmail, breaches, browser"),
+        "{err}"
+    );
+
+    let approved = store.choices("approved").expect("read");
+    for (n, c) in approved.iter().enumerate() {
+        let i = flow::next_at(&store, at(0)).expect("next");
+        assert_valid_instruction(&i);
+        assert_eq!(i.phase, Phase::Act);
+        let Step::AskUser {
+            key,
+            say,
+            input,
+            options,
+            answer_with,
+        } = &i.step
+        else {
+            panic!("expected a guided step: {i:?}")
+        };
+        assert_eq!(*key, flow::ACT_KEY);
+        assert_eq!(*input, flow::InputKind::Choice);
+        let values: Vec<&str> = options.iter().map(|o| o.value).collect();
+        assert_eq!(values, ["done_user_confirmed", "failed", "skipped"]);
+        assert_eq!(
+            answer_with,
+            &["accountsweep", "mark", c.account_id.as_str()]
+        );
+        assert!(
+            say.starts_with(&format!("Step {} of {}: ", n + 1, approved.len())),
+            "{say}"
+        );
+        assert!(say.contains(" Open https://"), "{say}");
+        assert!(say.contains("\n1. "), "{say}");
+        flow::mark(&store, &c.account_id, "skipped", at(0)).expect("marks");
+    }
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_eq!(i.phase, Phase::Report);
 }
 
 /// A card as the `browser_act` instruction it becomes, checked against next.v1.
@@ -653,6 +789,18 @@ fn every_recipe_action_makes_a_card_within_the_contract() {
                         c.agent_clicks,
                         r.agent_clicks && action != UserAction::Delete
                     );
+                    // As the step the agent gets, with a browser or without:
+                    // valid, and within its budget (D129).
+                    for browser in [true, false] {
+                        let i = flow::act_instruction(&item, action, 10, 10, browser);
+                        assert_valid_instruction(&i);
+                        let bytes = serde_json::to_string(&i).expect("serializes").len();
+                        assert!(
+                            bytes <= ACT_STEP_BUDGET_BYTES,
+                            "{} {action:?} browser={browser}: {bytes} bytes",
+                            r.id
+                        );
+                    }
                 }
             }
         }
