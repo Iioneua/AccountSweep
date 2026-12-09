@@ -4,6 +4,7 @@
 //! the agent only relays questions, reads through its connectors and acts in
 //! the browser. See `SPEC.md` §0 and §5.
 
+pub mod audit;
 pub mod classify;
 pub mod error;
 pub mod flow;

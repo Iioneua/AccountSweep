@@ -44,6 +44,8 @@ pub enum ErrorCode {
     /// A reply to the review names a list that has changed since it was
     /// shown; show the new list.
     ListChanged,
+    /// `log --verify` found the audit log changed, cut short or replaced.
+    AuditLogBroken,
     /// An unexpected internal failure.
     Internal,
 }
@@ -65,6 +67,7 @@ impl ErrorCode {
             ErrorCode::Storage => "STORAGE",
             ErrorCode::Network => "NETWORK",
             ErrorCode::ListChanged => "LIST_CHANGED",
+            ErrorCode::AuditLogBroken => "AUDIT_LOG_BROKEN",
             ErrorCode::Internal => "INTERNAL",
         }
     }
@@ -177,6 +180,7 @@ mod tests {
             ErrorCode::Storage,
             ErrorCode::Network,
             ErrorCode::ListChanged,
+            ErrorCode::AuditLogBroken,
             ErrorCode::Internal,
         ];
         for code in all {

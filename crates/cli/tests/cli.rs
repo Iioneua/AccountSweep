@@ -548,6 +548,55 @@ fn consent_reset_forgets_the_answer() {
 }
 
 #[test]
+fn the_audit_log_lists_decisions_and_verifies_its_chain() {
+    let mut s = AgentSession::new("audit-log");
+    assert_eq!(s.call(&["log"], None)["data"]["entries"], 0);
+    s.call(&["answer", "consent", "yes"], None);
+    s.call(&["answer", "sources", "gmail"], None);
+    s.call(&["consent", "--reset"], None);
+
+    let log = s.call(&["log"], None);
+    assert_eq!(log["data"]["entries"], 3);
+    let events: Vec<&str> = log["data"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|e| e["event"].as_str().expect("event"))
+        .collect();
+    assert_eq!(
+        events,
+        ["consent_given", "sources_chosen", "consent_withdrawn"]
+    );
+    assert_eq!(log["data"]["items"][1]["detail"], "gmail");
+    // Hashes stay in the database; the output has no use for them.
+    assert!(log["data"]["items"][0].get("hash").is_none());
+    let newest = s.call(&["log", "--limit", "1"], None);
+    assert_eq!(newest["data"]["shown"], 1);
+    assert_eq!(newest["data"]["items"][0]["event"], "consent_withdrawn");
+
+    let ok = s.call(&["log", "--verify"], None);
+    assert_eq!(ok["data"]["intact"], true);
+    assert_eq!(ok["data"]["entries"], 3);
+
+    // Changed behind the tool's back: the check fails with its own code.
+    let db = rusqlite::Connection::open(s.home.0.join("accountsweep.db")).expect("opens");
+    db.execute_batch(
+        "DROP TRIGGER audit_log_no_update;
+         UPDATE audit_log SET event = 'consent_refused' WHERE seq = 1;",
+    )
+    .expect("tampers");
+    let broken = s.refused(&["log", "--verify"]);
+    assert_eq!(broken["error"]["code"], "AUDIT_LOG_BROKEN");
+    assert!(
+        broken["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("entry 1"),
+        "{broken}"
+    );
+}
+
+#[test]
 fn version_flag_prints_crate_version() {
     let out = run(&["--version"]);
     assert!(out.status.success());

@@ -11,6 +11,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::audit::{Event, NewEntry};
 use crate::error::{Error, Result};
 use crate::model::Account;
 use crate::news;
@@ -813,6 +814,7 @@ pub fn approve_chat(
             store.clear_approvals(false)?;
             store.set_meta_value(REVIEW_OFFSET, None)?;
             store.set_meta_value(REVIEW_CLOSED_AT, Some(&ts))?;
+            store.log(&[NewEntry::event(Event::NothingChosen)])?;
             Ok(ChatOutcome::Nothing)
         }
         Reply::Select(chosen) => {
@@ -837,7 +839,8 @@ pub fn approve_chat(
 pub fn reset_review(store: &Store) -> Result<()> {
     store.clear_approvals(false)?;
     store.set_meta_value(REVIEW_OFFSET, None)?;
-    store.set_meta_value(REVIEW_CLOSED_AT, None)
+    store.set_meta_value(REVIEW_CLOSED_AT, None)?;
+    store.log(&[NewEntry::event(Event::ChoicesReset)])
 }
 
 fn timestamp(t: OffsetDateTime) -> String {
@@ -951,7 +954,26 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
             ));
         }
     }
-    store.set_answer(key, &value)
+    store.set_answer(key, &value)?;
+    let entry = match (key, value.as_str()) {
+        (CONSENT_KEY, "yes") => NewEntry::event(Event::ConsentGiven),
+        (CONSENT_KEY, _) => NewEntry::event(Event::ConsentRefused),
+        (NEWS_KEY, "yes") => NewEntry::event(Event::NewsAllowed),
+        (NEWS_KEY, _) => NewEntry::event(Event::NewsRefused),
+        _ => NewEntry::with_detail(Event::SourcesChosen, &value),
+    };
+    store.log(&[entry])
+}
+
+/// Withdraw consent (`consent --reset`): the tool asks again before reading
+/// anything. Returns whether there was an answer to withdraw.
+pub fn withdraw_consent(store: &Store) -> Result<bool> {
+    if store.answer(CONSENT_KEY)?.is_none() {
+        return Ok(false);
+    }
+    store.remove_answer(CONSENT_KEY)?;
+    store.log(&[NewEntry::event(Event::ConsentWithdrawn)])?;
+    Ok(true)
 }
 
 /// The user's yes or no to the read-back of their selection.
@@ -968,7 +990,10 @@ pub fn confirm(store: &Store, value: &str, now: OffsetDateTime) -> Result<()> {
             store.set_meta_value(REVIEW_OFFSET, None)?;
             store.set_meta_value(REVIEW_CLOSED_AT, None)
         }
-        "no" => store.clear_approvals(true),
+        "no" => {
+            store.clear_approvals(true)?;
+            store.log(&[NewEntry::event(Event::PlanDeclined)])
+        }
         _ => Err(invalid(APPROVE_CONFIRM_KEY, "yes or no")),
     }
 }
@@ -984,11 +1009,14 @@ fn invalid(key: &str, expected: &str) -> Error {
 /// (the catalog can't be downloaded).
 pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
-        "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes"),
-        "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes"),
-        other => Err(Error::coded(
-            ErrorCode::InvalidAnswer,
-            format!("unknown step '{other}'. Supported: gmail, breaches"),
-        )),
+        "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes")?,
+        "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes")?,
+        other => {
+            return Err(Error::coded(
+                ErrorCode::InvalidAnswer,
+                format!("unknown step '{other}'. Supported: gmail, breaches"),
+            ));
+        }
     }
+    store.log(&[NewEntry::with_detail(Event::StepSkipped, source)])
 }

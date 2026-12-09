@@ -473,6 +473,154 @@ fn a_reply_becomes_a_read_back_and_only_a_yes_approves_it() {
     review_page(&store, at(26));
 }
 
+/// (event, item, action, detail) of one audit-log entry.
+type AuditRow = (String, Option<String>, Option<String>, Option<String>);
+
+/// Every audit-log entry, oldest first.
+fn audit_events(store: &Store) -> Vec<AuditRow> {
+    store
+        .audit_entries()
+        .expect("reads")
+        .into_iter()
+        .map(|e| (e.event, e.item, e.action, e.detail))
+        .collect()
+}
+
+#[test]
+fn the_audit_log_records_each_decision_in_a_verified_chain() {
+    let (_home, store) = reviewing("audit-decisions");
+    let (_, token) = review_page(&store, at(0));
+    flow::approve_chat(&store, &token, "1 logout, 5 delete", at(0)).expect("reads");
+    flow::confirm(&store, "no", at(0)).expect("no");
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    flow::reset_review(&store).expect("reset");
+    flow::skip(&store, "breaches").expect("skip");
+    assert!(flow::withdraw_consent(&store).expect("withdraw"));
+    // Nothing to withdraw a second time, and nothing logged for it.
+    assert!(!flow::withdraw_consent(&store).expect("withdraw"));
+
+    let s = |v: &str| Some(v.to_string());
+    let mut expected = vec![
+        ("consent_given".to_string(), None, None, None),
+        ("sources_chosen".to_string(), None, None, s("gmail")),
+        // A selection waiting for its yes isn't a decision yet; the no is.
+        ("plan_declined".to_string(), None, None, None),
+    ];
+    for c in &approved {
+        expected.push((
+            "plan_approved".to_string(),
+            Some(c.account_id.clone()),
+            Some(c.action.clone()),
+            None,
+        ));
+    }
+    expected.extend([
+        ("choices_reset".to_string(), None, None, None),
+        ("step_skipped".to_string(), None, None, s("breaches")),
+        ("consent_withdrawn".to_string(), None, None, None),
+    ]);
+    assert_eq!(approved.len(), 3);
+    assert_eq!(audit_events(&store), expected);
+
+    let entries = store.audit_entries().expect("reads");
+    let seqs: Vec<i64> = entries.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=9).collect::<Vec<i64>>());
+    assert_eq!(entries[0].prev_hash, accountsweep_core::audit::GENESIS);
+    assert!(entries.windows(2).all(|w| w[1].prev_hash == w[0].hash));
+    // The approvals carry the time of the yes.
+    assert!(
+        entries[3].at.starts_with("2026-12-08T13:00:00"),
+        "{}",
+        entries[3].at
+    );
+    let v = store.verify_audit_log().expect("verifies");
+    assert!(v.intact, "{v:?}");
+    assert_eq!(v.entries, 9);
+}
+
+/// A store with a few audit entries, and a second connection to its file
+/// for tampering.
+fn logged(name: &str) -> (TempHome, Store, rusqlite::Connection) {
+    let (home, store) = consented(name);
+    flow::skip(&store, "gmail").expect("skip");
+    flow::skip(&store, "breaches").expect("skip");
+    assert_eq!(store.verify_audit_log().expect("verifies").entries, 4);
+    let raw = rusqlite::Connection::open(home.path().join(store::DB_FILE)).expect("opens");
+    (home, store, raw)
+}
+
+fn drop_guards(raw: &rusqlite::Connection) {
+    raw.execute_batch("DROP TRIGGER audit_log_no_update; DROP TRIGGER audit_log_no_delete;")
+        .expect("drops");
+}
+
+#[test]
+fn the_audit_log_refuses_changes_and_shows_tampering() {
+    // The database refuses to change or remove entries.
+    let (_home, store, raw) = logged("audit-guards");
+    let err = raw
+        .execute("UPDATE audit_log SET detail = 'x' WHERE seq = 2", [])
+        .expect_err("refused");
+    assert!(err.to_string().contains("append-only"), "{err}");
+    let err = raw
+        .execute("DELETE FROM audit_log WHERE seq = 4", [])
+        .expect_err("refused");
+    assert!(err.to_string().contains("append-only"), "{err}");
+    assert!(store.verify_audit_log().expect("verifies").intact);
+
+    // Around the guards: a changed entry fails its hash.
+    let (_home, store, raw) = logged("audit-changed");
+    drop_guards(&raw);
+    raw.execute(
+        "UPDATE audit_log SET detail = 'gmail,news' WHERE seq = 2",
+        [],
+    )
+    .expect("changes");
+    let v = store.verify_audit_log().expect("verifies");
+    assert!(!v.intact);
+    assert_eq!(v.bad_entry, Some(2));
+    assert!(
+        v.problem.as_deref().expect("problem").contains("changed"),
+        "{v:?}"
+    );
+
+    // A removed entry breaks the link of the next one.
+    let (_home, store, raw) = logged("audit-removed");
+    drop_guards(&raw);
+    raw.execute("DELETE FROM audit_log WHERE seq = 2", [])
+        .expect("deletes");
+    let v = store.verify_audit_log().expect("verifies");
+    assert_eq!((v.intact, v.bad_entry), (false, Some(3)), "{v:?}");
+    assert!(
+        v.problem.as_deref().expect("problem").contains("removed"),
+        "{v:?}"
+    );
+
+    // Removing the newest entries leaves a valid chain, but not the head.
+    let (_home, store, raw) = logged("audit-cut");
+    drop_guards(&raw);
+    raw.execute("DELETE FROM audit_log WHERE seq >= 3", [])
+        .expect("deletes");
+    let v = store.verify_audit_log().expect("verifies");
+    assert!(!v.intact, "{v:?}");
+    assert_eq!(v.entries, 2);
+    assert!(
+        v.problem
+            .as_deref()
+            .expect("problem")
+            .contains("newest entry recorded is 4"),
+        "{v:?}"
+    );
+
+    // New entries still chain on after an intact log.
+    let (_home, store, _raw) = logged("audit-append");
+    flow::reset_review(&store).expect("reset");
+    let v = store.verify_audit_log().expect("verifies");
+    assert_eq!((v.intact, v.entries), (true, 5));
+}
+
 #[test]
 fn none_closes_the_review_and_reset_opens_it_again() {
     let (home, store) = reviewing("review-none");

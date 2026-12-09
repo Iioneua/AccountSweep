@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::audit::{self, Entry, Event, NewEntry, Verification};
 use crate::classify::{match_key, site_match_keys};
 use crate::error::Result;
 use crate::model::{
@@ -24,7 +25,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -148,6 +149,28 @@ CREATE TABLE news_mentions (
     tier    INTEGER NOT NULL,
     PRIMARY KEY (domain, rank)
 ) STRICT;
+";
+
+/// The audit log (`audit` module): append-only, enforced by triggers; only
+/// `purge` removes it, with the whole file. `item` has no foreign key on
+/// purpose: entries outlive the item rows they name.
+const MIGRATION_7: &str = "
+CREATE TABLE audit_log (
+    seq       INTEGER PRIMARY KEY CHECK (seq > 0),
+    at        TEXT NOT NULL,
+    event     TEXT NOT NULL,
+    item      TEXT,
+    action    TEXT,
+    detail    TEXT,
+    prev_hash TEXT NOT NULL,
+    hash      TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+
+CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 ";
 
 /// `meta` key: when the breach catalog was downloaded (RFC 3339).
@@ -314,6 +337,7 @@ impl Store {
             (4, MIGRATION_4),
             (5, MIGRATION_5),
             (6, MIGRATION_6),
+            (7, MIGRATION_7),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -322,7 +346,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 6, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 7, "add the new migration above");
         Ok(())
     }
 
@@ -679,9 +703,26 @@ impl Store {
     }
 
     /// The user said yes to the read-back: the pending selection replaces
-    /// any earlier approvals. Returns how many items were approved.
+    /// any earlier approvals, and each approved item goes into the audit log
+    /// in the same transaction. Returns how many items were approved.
     pub fn approve_pending(&self, now: &str) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
+        let pending: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, action FROM approvals WHERE status = 'pending' ORDER BY position",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let entries: Vec<NewEntry<'_>> = pending
+            .iter()
+            .map(|(id, action)| NewEntry {
+                item: Some(id),
+                action: Some(action),
+                ..NewEntry::event(Event::PlanApproved)
+            })
+            .collect();
+        audit::append(&tx, now, &entries)?;
         tx.execute("DELETE FROM approvals WHERE status = 'approved'", [])?;
         let n = tx.execute(
             "UPDATE approvals SET status = 'approved', approved_at = ?1 WHERE status = 'pending'",
@@ -689,6 +730,24 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Append entries to the audit log, at the current time.
+    pub fn log(&self, entries: &[NewEntry<'_>]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        audit::append(&tx, &now(), entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every audit-log entry, oldest first.
+    pub fn audit_entries(&self) -> Result<Vec<Entry>> {
+        audit::entries(&self.conn)
+    }
+
+    /// Walk the audit log's hash chain.
+    pub fn verify_audit_log(&self) -> Result<Verification> {
+        audit::verify(&self.conn)
     }
 
     /// Forget choices: the pending selection only, or everything.

@@ -129,6 +129,17 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+    /// Show the audit log: what you decided and what was done. Entries
+    /// can't be changed, and each one is chained to the one before it by a
+    /// hash, so `--verify` can tell whether anything was altered.
+    Log {
+        /// Check the whole chain instead of listing entries.
+        #[arg(long)]
+        verify: bool,
+        /// Show at most this many of the newest entries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Show your Basic-mode consent, or reset it.
     Consent {
         /// Forget your answer; the tool will ask again before anything is read.
@@ -180,6 +191,7 @@ impl Command {
             Command::Explain { .. } => "explain",
             Command::Approve { .. } => "approve",
             Command::Report { .. } => "report",
+            Command::Log { .. } => "log",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -584,10 +596,34 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             };
             Output::same(human, &saved)
         }
+        Command::Log { verify, limit } => {
+            let store = open_store(cli)?;
+            if *verify {
+                let v = store.verify_audit_log()?;
+                if !v.intact {
+                    return Err(Error::coded(
+                        ErrorCode::AuditLogBroken,
+                        format!(
+                            "the audit log failed its check: {}",
+                            v.problem.as_deref().unwrap_or("unknown problem")
+                        ),
+                    ));
+                }
+                return Output::same(
+                    format!(
+                        "The audit log is intact: {} entr{}, every hash checks out.",
+                        v.entries,
+                        if v.entries == 1 { "y" } else { "ies" }
+                    ),
+                    &v,
+                );
+            }
+            log_output(&store, *limit, mode)
+        }
         Command::Consent { reset } => {
             let store = open_store(cli)?;
             if *reset {
-                store.remove_answer(flow::CONSENT_KEY)?;
+                flow::withdraw_consent(&store)?;
             }
             let value = store.answer(flow::CONSENT_KEY)?;
             let at = store.answered_at(flow::CONSENT_KEY)?;
@@ -810,6 +846,71 @@ fn list_output(
     Ok(Output {
         human,
         json: to_value(&full)?,
+        agent,
+    })
+}
+
+/// The newest `limit` audit-log entries, oldest of them first. Agent output
+/// shrinks to fit the size cap.
+fn log_output(store: &Store, limit: usize, mode: Mode) -> Result<Output, Error> {
+    let all = store.audit_entries()?;
+    let total = all.len();
+    let newest = &all[total - limit.min(total)..];
+
+    #[derive(Serialize)]
+    struct LogPage<'a> {
+        entries: usize,
+        shown: usize,
+        items: &'a [accountsweep_core::audit::Entry],
+    }
+    let mut start = 0;
+    let agent = loop {
+        let page = &newest[start..];
+        let value = to_value(&LogPage {
+            entries: total,
+            shown: page.len(),
+            items: page,
+        })?;
+        let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(0);
+        if mode != Mode::Agent || size + 200 <= AGENT_OUTPUT_LIMIT || page.len() <= 1 {
+            break value;
+        }
+        start += 1;
+    };
+
+    let mut human = String::new();
+    if total == 0 {
+        human.push_str("The audit log is empty: nothing has been decided or done yet.");
+    } else {
+        if newest.len() < total {
+            human.push_str(&format!(
+                "The newest {} of {total} entries (use --limit for more):\n",
+                newest.len()
+            ));
+        }
+        for e in newest {
+            let mut line = format!("#{:<4} {}  {:<18}", e.seq, e.at, e.event);
+            if let Some(item) = &e.item {
+                match store.account(item)? {
+                    Some(a) => line.push_str(&format!("  {} ({item})", a.site)),
+                    None => line.push_str(&format!("  {item}")),
+                }
+            }
+            for extra in [&e.action, &e.detail].into_iter().flatten() {
+                line.push_str(&format!("  {extra}"));
+            }
+            human.push_str(line.trim_end());
+            human.push('\n');
+        }
+        human.push_str("Run `accountsweep log --verify` to check that nothing was altered.");
+    }
+    Ok(Output {
+        human,
+        json: to_value(&LogPage {
+            entries: total,
+            shown: newest.len(),
+            items: newest,
+        })?,
         agent,
     })
 }
