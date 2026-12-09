@@ -171,7 +171,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → rules compute recommendations. The news check isn't part of the sweep (D119): it runs only when the user asks (see **News check**) |
 | **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
-| **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
+| **act** | For each approved item, one at a time in the order chosen: `browser_act` 🤖 with its action card → `mark <item> <result>`. Where the card says `agent_clicks = false`, and for every final delete click, the agent opens the page and guides; the user 👤 clicks. Without a browser (`skip browser`) or a known site, a guided `ask_user` 👤 (URL + steps; done / couldn't / skip) answered with `mark` (D130) |
 | **verify** | For revokes on pages that can be re-read: `browser_read` 🤖 again → the tool diffs and marks `done_verified`. Otherwise `done_user_confirmed` |
 | **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan, next steps (change passwords at breached sites, 2FA, do the plan yourself until M3; from M3 also what was done, failed and handed to you), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
 
@@ -192,14 +192,14 @@ accountsweep scan gmail [--since] [--max]    # [Advanced] needs auth gmail
 accountsweep import <file> [--format bitwarden|chrome|csv]   # [Advanced]
 accountsweep ingest --kind <kind>            # stdin JSON from the agent (connector_read, browser_read); strict schema
 accountsweep breaches [--check-email]        # --check-email is [Advanced]
-accountsweep skip gmail|breaches             # go on without a source or step
+accountsweep skip gmail|breaches|browser     # go on without a source or step; browser: guided steps instead of browser ones
 accountsweep news                            # on request, after `answer news yes`: recent security news for the sites found, ≤ 6 per run
 accountsweep list [filters] [--json|--agent] # [Advanced] filters (below)
 accountsweep show <id> | explain <id>
 accountsweep review                          # [Advanced] TUI (local web page `--web` in v0.2)
 accountsweep approve --list <token> --chat "<reply>"   # Basic: read the reply to the review list; a read-back to confirm follows
 accountsweep approve --reset                 # forget every choice; the review list comes back
-accountsweep mark <item> <result> [--note]
+accountsweep mark <item> <result>            # an approved step's result: done_user_confirmed|handed_to_user|failed|skipped (done_verified is the tool's own, D130)
 accountsweep report [--format html|md|json] [--out FILE]   # html saved in the data folder; md/json print in human mode; machine modes only ever save
 accountsweep log [--limit N] [--verify]       # the audit log: decisions and actions, newest last; --verify checks the hash chain (AUDIT_LOG_BROKEN if it fails)
 accountsweep recipes list | show <id> | validate <file>   # the built-in recipes; check a recipe file you wrote
