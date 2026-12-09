@@ -630,9 +630,11 @@ fn review_pages_refuses_stale_lists_and_resets() {
     let i = s.call(&["next"], None);
     let say = i["say"].as_str().expect("say");
     assert!(
-        say.starts_with(&format!("More of my suggestions ({}-", shown + 1)),
+        say.starts_with(&format!("More of my suggestions ({}-30 of 30):", shown + 1)),
         "{say}"
     );
+    // The last page offers no "more": nothing is left.
+    assert!(!say.contains("\"more\""), "{say}");
 
     // A reply to another list is refused.
     let stale = s.refused(&["approve", "--list", "000000000000", "--chat", "1 delete"]);

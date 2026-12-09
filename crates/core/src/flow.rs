@@ -662,7 +662,7 @@ fn review_page(store: &Store, list: &ReviewList, offset: usize) -> Result<(Instr
         let say = format!(
             "{intro}\n{}\n{}",
             lines.join("\n"),
-            reply_help(total > count)
+            reply_help(offset + count < total)
         );
         let mut answer_with = cmd(&["approve", "--list"]);
         answer_with.push(list.token.clone());
