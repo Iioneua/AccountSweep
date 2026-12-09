@@ -81,10 +81,12 @@ accountsweep list                  # everything found, with the suggested action
 accountsweep show <id>             # one account in detail
 accountsweep explain <id>          # why AccountSweep suggests what it does
 accountsweep report                # save a report as a web page on this computer
+accountsweep log                   # the audit log: what you decided and what was done
+accountsweep log --verify          # check that no entry was changed or removed
 accountsweep purge --yes           # delete all local data
 ```
 
-Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`) and `review`, the terminal review (Advanced, M5), and `log --verify`, the audit log with tamper check (M3). The full command list is in [SPEC.md §7](SPEC.md).
+Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`) and `review`, the terminal review (Advanced, M5). The full command list is in [SPEC.md §7](SPEC.md).
 
 ## Site recipes
 
@@ -123,10 +125,10 @@ Recipes must contain no secrets and must use HTTPS links to the site itself. Che
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
-- [ ] **M3:** recipes, browser actions, verification, audit log (**Basic complete**)
+- [ ] **M3:** audit log ✓, recipes, browser actions (Claude in Chrome, or guided steps without it), verification, Claude Code plugin (**Basic complete**)
 - [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
-- [ ] **M6:** skill evals, docs, v0.1 release
+- [ ] **M6:** skill evals, docs, release workflow, v0.1
 
 Later: local web review page, Outlook, 1Password, French/Arabic, winget/Homebrew.
 

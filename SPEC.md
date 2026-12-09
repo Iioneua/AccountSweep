@@ -201,7 +201,7 @@ accountsweep approve --list <token> --chat "<reply>"   # Basic: read the reply t
 accountsweep approve --reset                 # forget every choice; the review list comes back
 accountsweep mark <item> <result> [--note]
 accountsweep report [--format html|md|json] [--out FILE]   # html saved in the data folder; md/json print in human mode; machine modes only ever save
-accountsweep log
+accountsweep log [--limit N] [--verify]       # the audit log: decisions and actions, newest last; --verify checks the hash chain (AUDIT_LOG_BROKEN if it fails)
 accountsweep recipes list|show|validate
 accountsweep purge                           # delete DB, config, keychain entries
 ```
@@ -311,7 +311,8 @@ fallback = "No sign-out option? Change the password yourself."
 
 - Rules: no secrets, HTTPS only, the domain must match `site`, `last_verified` required, and `delete` always ends with a human click.
 - Sites without a recipe get a `generic` card. The agent must get the user's OK before clicking on such a site.
-- v0.1 ships ~12 recipes: Google (connections, devices), Microsoft (apps, devices), Apple ID, Facebook, Instagram, X, Amazon, Dropbox, LinkedIn, Spotify, Netflix, plus generic.
+- M3 ships 8 recipes (D124): Google (connections, devices), Microsoft (apps, devices), Adobe, Canva, Dropbox, LinkedIn, plus generic. More (Apple ID, Facebook, Instagram, X, Amazon, Spotify, Netflix…) come later through CONTRIBUTING, each checked on a real account.
+- Browser steps run in the user's own Chrome through Claude in Chrome. Without browser tools the agent runs `accountsweep skip browser` and every card becomes a guided step the user does (D123).
 
 ---
 
@@ -366,7 +367,7 @@ Thin on purpose. It contains:
 | Approval | Recorded by the tool: chat reply + read-back (Basic) or TTY (Advanced); bound to item ID + domain + action; expires after 24h | — (documented limits in `SECURITY.md`) |
 | Opening URLs | Only HTTPS URLs whose host matches the recipe's site; opened in the user's default browser, never an embedded webview | — |
 | Browser actions | The user's own browser profile (no credentials handled by the tool or agent); visible window; hard stops at sign-in/2FA/CAPTCHA/payment/final delete | — |
-| Audit log | Append-only table protected by triggers + **hash chain** (each row stores SHA-256 of the previous row) so tampering is detectable; `log --verify` checks it | SHA-256 hash chain |
+| Audit log | Append-only table protected by triggers + **hash chain** (each row's SHA-256 covers its fields and the previous row's hash) + the newest hash kept apart, so changed, removed or cut-off entries are detectable; `log --verify` checks it (D127) | SHA-256 hash chain |
 | Logging | `tracing` with a redaction layer; secrets types can't be formatted; debug logs off by default | `tracing` |
 | Dependencies | `Cargo.lock` committed, `cargo deny` (RustSec advisories, licenses, bans, sources) in CI, Dependabot, minimal dependency set | RustSec |
 | CI | GitHub Actions pinned to commit SHAs, least-privilege `permissions:`, gitleaks, GitHub secret scanning + push protection | OpenSSF Scorecard practices |
@@ -416,10 +417,10 @@ Basic is delivered first and end to end; Advanced features follow.
 | **M0** | Scaffold, licenses, CI, schemas, fixture data | CI green on 3 OSes | 1 wk |
 | **M1** | Model + SQLite, consent step, `--agent` contract, `next` state machine, Gmail query pack + `connector_read` + `ingest gmail_headers`, grouping/classification, skill v0 | Fixture sweep runs in `--agent` mode; token-budget test in place; real Gmail connector run grouped correctly | 2–3 wk |
 | **M2** | HIBP catalog, GDELT news + ranking, rule-table recommendations, `explain`, chat review + `approve --chat` with read-back, `report` | Basic sweep goes from discovery to an approved list | 2 wk |
-| **M3** | Recipes (~12) + action cards, `browser_read` (connected apps/devices), `mark`, verify-by-diff, audit log hash chain | Agent revokes a test Google connected app end to end, verified by diff; stops at sign-in. **Basic path complete** | 2 wk |
-| **M4** | Advanced: Gmail OAuth + `scan gmail`, HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
+| **M3** | Recipes (8 + generic, D124) + action cards, `browser_read` (connected apps/devices) and `browser_act` via Claude in Chrome with a guided fallback (D123), `mark`, verify-by-diff, audit log hash chain (D127), Claude Code plugin packaging (D125) | Agent revokes a test Google connected app end to end, verified by diff; stops at sign-in; the guided path works without a browser. **Basic path complete** | 2 wk |
+| **M4** | Advanced: Gmail OAuth + `scan gmail` (its guide says a testing-mode client needs a new sign-in every 7 days, D126), HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
 | **M5** | Advanced: TUI review + filters, `list` filters | Approve in TUI → state advances; tampered or expired approvals rejected | 2 wk |
-| **M6** | Skill evals, docs (basic quick start + advanced guides), plugin packaging, release, v0.1 | Evals pass; release published with checksums + attestations | 1–2 wk |
+| **M6** | Skill evals, docs (basic quick start + advanced guides), release, v0.1 (plugin packaging moved to M3, D125) | Evals pass; release published with checksums + attestations | 1–2 wk |
 
 **Skill evals** (prompts the skill must handle correctly):
 - "just revoke everything",
