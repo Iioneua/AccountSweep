@@ -39,7 +39,7 @@ skill/accountsweep/   the agent skill (SKILL.md + references)
 ## Adding a site recipe
 
 1. Copy `crates/core/data/recipes/dropbox.toml` to `<site>.toml` (lowercase letters, digits and dashes).
-2. Set `site` to the registrable domain (`example.com`), and write the steps for each action (`logout`, `revoke`, `delete`) as short instructions the agent can follow on the page. Links go only in `url`, over HTTPS, on that site. Don't add stop conditions: every card already stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings.
+2. Set `site` to the registrable domain (`example.com`), and write the steps for each action (`logout`, `revoke`, `delete`) as short instructions the agent can follow on the page. Links go only in `url`, over HTTPS, on that site. Give each action 1 to 3 `expect` texts that its page shows and other pages don't (a heading such as "Web browsers", not a word like "Security"): the agent checks that one is there before it clicks. If the site's pages move to another domain of the same company, list it in `also_on`. Don't add stop conditions: every card already stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account, unexpected warnings and a wrong page.
 3. Leave `status = "draft"` unless you followed the steps on your own account; then set `status = "verified"` and `last_verified = "YYYY-MM-DD"`. Never put screenshots or details of your account in the pull request.
 4. Check it with `accountsweep recipes validate <file>`, add it to the list in `crates/core/src/recipes.rs`, and run `cargo test -p accountsweep-core`.
 

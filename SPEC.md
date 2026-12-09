@@ -288,11 +288,13 @@ The tool turns an approved item + its recipe into one **action card**, the only 
 ```json
 { "do": "browser_act", "item": "acc_1f0c9a2b7d3e", "site": "Dropbox", "action": "logout",
   "url": "https://www.dropbox.com/account/security",
+  "stay_on": ["dropbox.com"],
+  "expect": ["Web browsers"],
   "steps": ["Under \"Web browsers\", sign out of every session except the current one (it is marked as current).",
             "Leave the linked devices and apps alone unless the user names one to remove.",
             "No sign-out option? Advise the user to change their Dropbox password on the same page."],
   "success": "Only the current browser session is listed under \"Web browsers\".",
-  "stop_if": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"],
+  "stop_if": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning", "wrong_page"],
   "agent_clicks": true,
   "results": ["done_verified", "done_user_confirmed", "handed_to_user", "failed", "skipped"],
   "report_with": ["accountsweep", "mark", "acc_1f0c9a2b7d3e"] }
@@ -302,6 +304,7 @@ Recipe source (`crates/core/data/recipes/dropbox.toml`, embedded in the binary; 
 ```toml
 name = "Dropbox"
 site = "dropbox.com"
+also_on = []               # optional: other domains its pages move to (Microsoft: ["live.com"])
 serves = ["site"]          # or connected_apps / devices (Google, Microsoft account pages)
 status = "draft"           # "verified" + last_verified = "YYYY-MM-DD" once followed on a real account
 agent_clicks = true
@@ -309,11 +312,13 @@ agent_clicks = true
 [actions.logout]
 url = "https://www.dropbox.com/account/security"
 steps = ["...", "..."]     # may name the app or device as {name}; then steps_any is required too
+expect = ["Web browsers"]  # 1 to 3 texts the page shows; the agent checks one is there before its first click
 success = "Only the current browser session is listed under \"Web browsers\"."
 fallback = "No sign-out option? Advise the user to change their Dropbox password on the same page."
 ```
 
-- Rules (checked by tests and `accountsweep recipes validate <file>`): HTTPS links on the recipe's site only (no query, fragment, port or user part), no links in the text, `{name}` the only placeholder, size limits, a date for verified recipes. Every card carries all seven stops; `delete` is never the agent's click.
+- Rules (checked by tests and `accountsweep recipes validate <file>`): HTTPS links on the recipe's site only (no query, fragment, port or user part), no links in the text, `{name}` the only placeholder, size limits, a date for verified recipes, 1 to 3 `expect` texts per action (3 to 60 characters; none for `generic`), at most 3 `also_on` domains. Every card carries all eight stops; `delete` is never the agent's click.
+- **The page check (D132):** every card says where the agent may be (`stay_on`: the recipe's site or the item's domain, plus `also_on`, with their subdomains) and, from a recipe, what the page shows (`expect`). Before its first click the agent checks both; an address elsewhere, or none of the texts on the page, is the `wrong_page` stop. It catches an outdated recipe, a redirect and a page steering the agent away. Generic cards have only `stay_on`.
 - A connected app or sign-in uses its provider's recipe; another item the recipe for its domain. Sites without a recipe (or an action their recipe lacks) get a `generic` card that opens `https://<domain>/` with `agent_clicks = false`: the agent must get the user's OK before clicking on such a site. Items without a domain get no card.
 - Names from email (apps, devices) are cleaned and quoted before they go into a step, so they can't carry instructions or links.
 - M3 ships 8 recipes (D124): Google (connections, devices), Microsoft (apps, devices), Adobe, Canva, Dropbox, LinkedIn, plus generic. More (Apple ID, Facebook, Instagram, X, Amazon, Spotify, Netflix…) come later through CONTRIBUTING, each checked on a real account.
