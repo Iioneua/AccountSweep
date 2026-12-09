@@ -92,12 +92,12 @@ The tool starts every sweep in **Basic**. It mentions Advanced only as a one-lin
 accountsweep/
   crates/
     core/          # model, SQLite store, sources, grouping, rules, HIBP, GDELT, recipes, state machine
+      data/        # rules as TOML; data/recipes/ holds the site recipes (D128); all embedded at build time
       schemas/     # JSON Schemas (tool ↔ agent contract), embedded in the binary
       tests/fixtures/{valid,invalid}/  # examples every schema must accept / reject
     cli/           # binary "accountsweep": clap, human output, --agent output contract
     tui/           # ratatui review + approval screen
     # web/         # v0.2: local review page (axum on 127.0.0.1), hardened per §11.1
-  recipes/         # site action cards (TOML), embedded into the binary at build time
   skill/accountsweep/
     SKILL.md       # thin: rules + how to handle each instruction type (~150 lines)
     references/
@@ -202,7 +202,7 @@ accountsweep approve --reset                 # forget every choice; the review l
 accountsweep mark <item> <result> [--note]
 accountsweep report [--format html|md|json] [--out FILE]   # html saved in the data folder; md/json print in human mode; machine modes only ever save
 accountsweep log [--limit N] [--verify]       # the audit log: decisions and actions, newest last; --verify checks the hash chain (AUDIT_LOG_BROKEN if it fails)
-accountsweep recipes list|show|validate
+accountsweep recipes list | show <id> | validate <file>   # the built-in recipes; check a recipe file you wrote
 accountsweep purge                           # delete DB, config, keychain entries
 ```
 
@@ -284,33 +284,36 @@ The rule table lives in `crates/core/data/recommendations.toml` (conditions, act
 The tool turns an approved item + its recipe into one **action card**, the only thing the agent sees for that task:
 
 ```json
-{ "do": "browser_act", "item": "itm_7c21", "site": "Dropbox", "action": "logout",
+{ "do": "browser_act", "item": "acc_1f0c9a2b7d3e", "site": "Dropbox", "action": "logout",
   "url": "https://www.dropbox.com/account/security",
-  "steps": ["Under 'Web browsers', remove every session except the current one.",
-            "Under 'Devices', unlink devices you don't recognise."],
-  "success": "Only the current browser session is listed.",
-  "stop_if": ["sign_in", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"],
+  "steps": ["Under \"Web browsers\", sign out of every session except the current one (it is marked as current).",
+            "Leave the linked devices and apps alone unless the user names one to remove.",
+            "No sign-out option? Advise the user to change their Dropbox password on the same page."],
+  "success": "Only the current browser session is listed under \"Web browsers\".",
+  "stop_if": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"],
   "agent_clicks": true,
-  "then": "accountsweep mark itm_7c21 <done_verified|done_user_confirmed|handed_to_user|failed|skipped>" }
+  "results": ["done_verified", "done_user_confirmed", "handed_to_user", "failed", "skipped"],
+  "report_with": ["accountsweep", "mark", "acc_1f0c9a2b7d3e"] }
 ```
 
-Recipe source (TOML, embedded in the binary; local overrides in the config dir):
+Recipe source (`crates/core/data/recipes/dropbox.toml`, embedded in the binary; D128):
 ```toml
-site = "dropbox.com"
 name = "Dropbox"
-last_verified = "2026-11-21"
+site = "dropbox.com"
+serves = ["site"]          # or connected_apps / devices (Google, Microsoft account pages)
+status = "draft"           # "verified" + last_verified = "YYYY-MM-DD" once followed on a real account
 agent_clicks = true
 
 [actions.logout]
 url = "https://www.dropbox.com/account/security"
-steps = ["...", "..."]
-success = "Only the current browser session is listed."
-stop_if = ["sign_in", "two_factor", "captcha"]
-fallback = "No sign-out option? Change the password yourself."
+steps = ["...", "..."]     # may name the app or device as {name}; then steps_any is required too
+success = "Only the current browser session is listed under \"Web browsers\"."
+fallback = "No sign-out option? Advise the user to change their Dropbox password on the same page."
 ```
 
-- Rules: no secrets, HTTPS only, the domain must match `site`, `last_verified` required, and `delete` always ends with a human click.
-- Sites without a recipe get a `generic` card. The agent must get the user's OK before clicking on such a site.
+- Rules (checked by tests and `accountsweep recipes validate <file>`): HTTPS links on the recipe's site only (no query, fragment, port or user part), no links in the text, `{name}` the only placeholder, size limits, a date for verified recipes. Every card carries all seven stops; `delete` is never the agent's click.
+- A connected app or sign-in uses its provider's recipe; another item the recipe for its domain. Sites without a recipe (or an action their recipe lacks) get a `generic` card that opens `https://<domain>/` with `agent_clicks = false`: the agent must get the user's OK before clicking on such a site. Items without a domain get no card.
+- Names from email (apps, devices) are cleaned and quoted before they go into a step, so they can't carry instructions or links.
 - M3 ships 8 recipes (D124): Google (connections, devices), Microsoft (apps, devices), Adobe, Canva, Dropbox, LinkedIn, plus generic. More (Apple ID, Facebook, Instagram, X, Amazon, Spotify, Netflix…) come later through CONTRIBUTING, each checked on a real account.
 - Browser steps run in the user's own Chrome through Claude in Chrome. Without browser tools the agent runs `accountsweep skip browser` and every card becomes a guided step the user does (D123).
 

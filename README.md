@@ -93,19 +93,19 @@ Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`)
 Each site has a small TOML file that describes where its security page is, what to click, and what success looks like. You can add a site without writing Rust.
 
 ```toml
-site = "dropbox.com"
 name = "Dropbox"
-last_verified = "2026-11-21"
+site = "dropbox.com"
+serves = ["site"]
+status = "draft"             # "verified" + last_verified once followed on a real account
 agent_clicks = true          # false = the agent opens the page, you click
 
 [actions.logout]
 url = "https://www.dropbox.com/account/security"
-steps = ["Under 'Web browsers', remove every session except the current one."]
-success = "Only the current browser session is listed."
-stop_if = ["sign_in", "two_factor", "captcha"]
+steps = ["Under \"Web browsers\", sign out of every session except the current one."]
+success = "Only the current browser session is listed under \"Web browsers\"."
 ```
 
-Recipes must contain no secrets and must use HTTPS links to the site itself. Check them with `accountsweep recipes validate`.
+Recipes may only link to the site itself over HTTPS, and their text may hold no links. The agent always stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings, whatever the recipe says, and never makes the final click of a deletion. See them with `accountsweep recipes list`; check one you wrote with `accountsweep recipes validate <file>`. The first eight (Google and Microsoft account pages, Adobe, Canva, Dropbox, LinkedIn) are drafts until each is followed on a real account.
 
 ## Data sources
 
@@ -125,7 +125,7 @@ Recipes must contain no secrets and must use HTTPS links to the site itself. Che
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
-- [ ] **M3:** audit log ✓, recipes, browser actions (Claude in Chrome, or guided steps without it), verification, Claude Code plugin (**Basic complete**)
+- [ ] **M3:** audit log ✓, recipes and action cards ✓, browser actions (Claude in Chrome, or guided steps without it), verification, Claude Code plugin (**Basic complete**)
 - [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
 - [ ] **M6:** skill evals, docs, release workflow, v0.1

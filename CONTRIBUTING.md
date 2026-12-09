@@ -26,14 +26,22 @@ CI runs all of these on Windows, macOS and Linux, plus a minimum-Rust-version ch
 
 ```
 crates/core/          library: data model, storage, workflow, agent contract
-  data/               rules as TOML: Gmail query pack, sender lists, subject rules
+  data/               rules as TOML: Gmail query pack, sender lists, subject rules, recommendations
+  data/recipes/       site recipes: where a site's security page is and what to do there
   schemas/            JSON Schemas (the tool ↔ agent contract)
   tests/fixtures/     valid/ and invalid/ schema examples, plus a fake Gmail sweep
 crates/cli/           the `accountsweep` binary
 skill/accountsweep/   the agent skill (SKILL.md + references)
 ```
 
-`recipes/` and `docs/` arrive with later milestones.
+`docs/` arrives with a later milestone.
+
+## Adding a site recipe
+
+1. Copy `crates/core/data/recipes/dropbox.toml` to `<site>.toml` (lowercase letters, digits and dashes).
+2. Set `site` to the registrable domain (`example.com`), and write the steps for each action (`logout`, `revoke`, `delete`) as short instructions the agent can follow on the page. Links go only in `url`, over HTTPS, on that site. Don't add stop conditions: every card already stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings.
+3. Leave `status = "draft"` unless you followed the steps on your own account; then set `status = "verified"` and `last_verified = "YYYY-MM-DD"`. Never put screenshots or details of your account in the pull request.
+4. Check it with `accountsweep recipes validate <file>`, add it to the list in `crates/core/src/recipes.rs`, and run `cargo test -p accountsweep-core`.
 
 ## Tuning rules
 
