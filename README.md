@@ -2,7 +2,7 @@
 
 > Find the accounts tied to your email, check whether those sites were hit by public data breaches, then **choose** what to log out of or revoke. Your AI agent does the legwork; you make every decision.
 
-**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches (and, if you want, recent breach news), suggests what to do, lets you choose in chat with a read-back, and saves a report on your computer. Acting on your choices (log-outs, revokes in your browser) comes next, in M3. The design is in [SPEC.md](SPEC.md).
+**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches, suggests what to do, lets you choose in chat with a read-back, and saves a report on your computer. Acting on your choices (log-outs, revokes in your browser) comes next, in M3. The design is in [SPEC.md](SPEC.md).
 
 ---
 
@@ -33,7 +33,7 @@ The agent installs the tool, checks the release checksum, and walks you through 
 
 1. It searches your Gmail for sign-up, receipt, password-reset and security-alert emails, notifications and newsletters. It uses a fixed set of searches defined by the tool and reads only sender, subject and date.
 2. It reads your Google and Microsoft "connected apps" and "devices" pages in your browser, if you agree.
-3. The tool groups everything by site, checks each site against [Have I Been Pwned](https://haveibeenpwned.com)'s public breach list (free, no key) and, if you want, recent breach news.
+3. The tool groups everything by site, checks each site against [Have I Been Pwned](https://haveibeenpwned.com)'s public breach list (free, no key). Recent breach news is a separate check you can ask for afterwards.
 4. You get a short numbered list in chat with a recommendation and a reason for each item. Reply with what you want, e.g. `3 logout, 7 revoke`.
 5. The tool reads your choices back. Nothing happens until you say **yes**.
 6. The agent does each approved item in a browser window you can watch. It stops and hands over at any sign-in, 2FA, CAPTCHA, payment page, or final "delete account" click.
@@ -108,7 +108,7 @@ Recipes must contain no secrets and must use HTTPS links to the site itself. Che
 ## Data sources
 
 - **Breaches:** [Have I Been Pwned](https://haveibeenpwned.com)'s public list of breached sites, licensed CC BY 4.0. The tool downloads the whole list (at most once a day) and matches it on your computer; nothing about you is sent.
-- **News (optional):** [The GDELT Project](https://www.gdeltproject.org)'s news index, searched for the last 3 months. Only the names of the sites found are sent, and only after you agree.
+- **News (on request):** [The GDELT Project](https://www.gdeltproject.org)'s news index, searched for the last 3 months. Not part of the sweep: it runs only when you ask for it and agree, and only the names of the sites found are sent. GDELT refuses many requests, so it may not finish; try again later.
 
 ## Limitations
 

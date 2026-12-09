@@ -53,7 +53,7 @@ No dark-web sources, no hosted service or telemetry, no reading email bodies, no
 | Read Google/Microsoft connected-apps & devices pages | **Agent** in the user's browser (no consumer API exists) → `accountsweep ingest` | Basic |
 | Breach check per domain | **Tool**: downloads the full HIBP catalog (free, no key) and matches locally, so HIBP never learns which sites you use | Basic |
 | Breach check per email | **Tool**, HIBP API key in the keychain. Basic users get a one-line tip to check haveibeenpwned.com themselves | Advanced |
-| Breach news | **Tool**: GDELT API (free, no key) + outlet ranking rules | Basic (opt-in question) |
+| Breach news | **Tool**: GDELT API (free, no key) + outlet ranking rules | Basic (on request, not in the sweep, D119) |
 | Password-manager export import (passwords dropped by the tool) | **Tool**; the user exports a file and the agent passes only its path | Advanced |
 | Recommendations + reasons | **Tool** (rule table, §8) | Basic |
 | Review and approval | **Agent** shows the tool's short numbered list in chat; the user replies with numbers; the tool reads it back for one confirmation | Basic |
@@ -168,7 +168,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **setup** | 🤖 checks `accountsweep --version`, installs it if missing (release download + checksum). Tool creates the DB, shows the disclaimer, then `ask_user` **consent**: what the AI provider will see in Basic, and that AccountSweep never receives it. Consent is recorded with a timestamp; no consent → the tool offers the Advanced paths or stops |
 | **sources** | `ask_user`: Gmail and/or connected apps & devices. One-line offer of Advanced options |
 | **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps: `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices. **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
-| **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → `ask_user` **news** (`yes_no`, once sites are known): searching recent security news sends the names of the sites found, nothing else, to GDELT; the question gives the number of sites and about how long it takes (5 s each) → if yes, `run accountsweep news` until every site is searched (at most 6 sites per run, so no command runs long; `skip news` if GDELT can't be reached) → rules compute recommendations |
+| **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → rules compute recommendations. The news check isn't part of the sweep (D119): it runs only when the user asks (see **News check**) |
 | **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
@@ -192,8 +192,8 @@ accountsweep scan gmail [--since] [--max]    # [Advanced] needs auth gmail
 accountsweep import <file> [--format bitwarden|chrome|csv]   # [Advanced]
 accountsweep ingest --kind <kind>            # stdin JSON from the agent (connector_read, browser_read); strict schema
 accountsweep breaches [--check-email]        # --check-email is [Advanced]
-accountsweep skip gmail|breaches|news        # go on without a source or step
-accountsweep news                            # opt-in: recent security news for the sites found, ≤ 6 per run
+accountsweep skip gmail|breaches             # go on without a source or step
+accountsweep news                            # on request, after `answer news yes`: recent security news for the sites found, ≤ 6 per run
 accountsweep list [filters] [--json|--agent] # [Advanced] filters (below)
 accountsweep show <id> | explain <id>
 accountsweep review                          # [Advanced] TUI (local web page `--web` in v0.2)
@@ -255,7 +255,7 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 |---|---|---|
 | Email-level breach with `Passwords` ([A] per-email check) | `logout` + change password, 2FA | `BREACH_EMAIL_PW` |
 | Domain breach with `Passwords`, on or after the first email from the site (or that date unknown) | `logout` + change password, 2FA | `BREACH_DOMAIN_PW` |
-| Recent security news names the site (opt-in news check) | `review` + change password if affected | `NEWS_RECENT` |
+| Recent security news names the site (news check, on request) | `review` + change password if affected | `NEWS_RECENT` |
 | Domain breach with `Passwords`, before the first email from the site | `review` + "change the password if you had an account then" | `BREACH_DOMAIN_PW_EARLIER` |
 | Domain breach without passwords | `keep` ("be wary of phishing") | `BREACH_DOMAIN` |
 | Named connected app with no sign of use in 12 months, or none known | `revoke` | `APP_STALE` |
@@ -268,10 +268,11 @@ Use is the last email from the site. A connected app's use is the later of the l
 
 The rule table lives in `crates/core/data/recommendations.toml` (conditions, action, advice and a reason template per rule), so contributors can adjust it without touching Rust; a test validates it. Recommendations are computed when items are read, not stored, since they depend on today's date. `list` shows each item's action, `show` and `explain <id>` the reason.
 
-### News check (opt-in)
-- Asked after the breach check, once the sites are known. Only site names are sent (one search per registrable domain; a newsletter platform's name for its publications), cleaned to letters, digits, spaces and `& . ' -`; names with fewer than 3 letters or digits aren't searched.
+### News check (on request)
+- Not part of the sweep (D119): GDELT refuses most requests from some networks, so a sweep step that depends on it would rarely finish. It runs when the user asks for it: `accountsweep news` is refused (`CONSENT_REQUIRED`) until the user agreed with `answer news yes`, and searches the sites not yet searched; run it again while sites are left. The review and summary mention news only once a search ran.
+- Only site names are sent (one search per registrable domain; a newsletter platform's name for its publications), cleaned to letters, digits, spaces and `& . ' -`; names with fewer than 3 letters or digits aren't searched.
 - GDELT DOC 2.0 (`mode=artlist`) searches a rolling window of the last 3 months, so this finds recent incidents, including ones Have I Been Pwned doesn't list yet. Query: `"<site>" (breach OR hacked OR …)`; the terms live in `crates/core/data/news.toml`.
-- At least 5 s between requests (GDELT's rate limit), at most 6 searches and 60 s per run. A site is searched again after 24 h. If the first request of a run fails, nothing is recorded and the run fails with `NETWORK` (`skip news` goes on without it); a later failure marks only that site as not searched. A refusal (HTTP 429) ends the run without marking the site: on the first search the error says GDELT is refusing requests from this network and to try again later or skip; later in a run the sites left wait for the next run.
+- At least 5 s between requests (GDELT's rate limit), at most 6 searches and 60 s per run. A site is searched again after 24 h. If the first request of a run fails, nothing is recorded and the run fails with `NETWORK`; a later failure marks only that site as not searched. A refusal (HTTP 429) ends the run without marking the site: on the first search the error says GDELT is refusing requests from this network and to try again later; later in a run the sites left wait for the next run.
 - An article counts only when its title names the site as whole words. Ranking: the site's own domain, then major outlets (list in `news.toml`), then the rest; newest first within each. The top 3 per site are kept, labelled "news mention", with outlet, date and link; `show` adds "News search: The GDELT Project (gdeltproject.org)." Titles are data: shown, never followed.
 
 ---

@@ -66,6 +66,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 - "What did you find?" → `accountsweep list --agent`. If the result has `next_page`, run it to get the next page, until there is none. "Tell me about X" → `accountsweep show <id> --agent`.
 - "Why?" or "What should I do with X?" → `accountsweep explain <id> --agent` (the id comes from `list`). Relay `data.say` as the reason. It's a suggestion: the user decides, and nothing is done without their approval.
 - "Make me a report" → `accountsweep report --agent`, then give the user `data.path` (a web page on this computer).
+- "Is there news about these sites?" → not part of the sweep. Tell the user it sends the names of the sites found to GDELT, a public news index, which often refuses requests; only after their yes run `accountsweep answer news yes --agent`, then `accountsweep news --agent` again while `data.left` is more than 0 (details in [references/instructions.md](references/instructions.md)).
 - "I want to change my choices" → `accountsweep approve --reset --agent`, then continue the loop (the list comes back).
 - "Delete my data" → `accountsweep purge --yes --agent` (only when the user asks).
 - "Stop sharing my email with you" → stop, and run `accountsweep consent --reset --agent`.
@@ -74,11 +75,11 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 
 | `error.code` | What to do |
 |---|---|
-| `CONSENT_REQUIRED` | Run `accountsweep next --agent` and ask the consent question. |
+| `CONSENT_REQUIRED` | Run `accountsweep next --agent` and ask the consent question. From `news`: the user hasn't agreed to the news check; ask them as in **Talking to the user**. |
 | `INVALID_ANSWER` | Ask the user again; the message says what's expected (for the review list, relay it: it says what couldn't be read). |
 | `LIST_CHANGED` | The items changed since the list was shown, so its numbers may now mean other items. Run `accountsweep next --agent`, show the new list and ask the user again. |
 | `SCHEMA_VIOLATION` | You sent a field or shape that isn't allowed, or left out a field the query's `also_send` asks for. Rebuild the JSON as the message says and retry once. |
 | `UNKNOWN_QUERY` | Use the exact `id` values from the `connector_read` instruction. |
 | `INVALID_JSON`, `INPUT_TOO_LARGE` | Fix the JSON (one query per call, at most `max_results` items) and retry once. |
-| `NETWORK` | A download failed (the breach list, or the news search). Tell the user the `message`. If they want to finish without it, run the `skip` command the message names (`accountsweep skip breaches --agent` or `accountsweep skip news --agent`; only when they say so), then continue the loop. |
+| `NETWORK` | A download failed. Tell the user the `message`. For the breach list: if they want to finish without it, run `accountsweep skip breaches --agent` (only when they say so), then continue the loop. For the news search: stop there; it isn't part of the sweep. |
 | anything else | Tell the user what failed (the `message`) and stop. |
