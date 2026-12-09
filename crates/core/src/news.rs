@@ -145,7 +145,8 @@ pub struct Site {
 
 /// Every site found (site items with a domain, once per domain). The name
 /// is the most confident item's; for a newsletter platform, the platform's
-/// own (its publications share its incidents).
+/// own (its publications share its incidents), and for the mailbox's
+/// provider its brand ("Google", not "Google (this Gmail account)").
 pub fn sites(store: &Store) -> Result<Vec<Site>> {
     let r = rules();
     let mut by_domain: BTreeMap<String, String> = BTreeMap::new();
@@ -154,7 +155,12 @@ pub fn sites(store: &Store) -> Result<Vec<Site>> {
         let Some(domain) = a.domain.filter(|_| a.provider.is_none()) else {
             continue;
         };
-        let name = if r.senders.platforms.contains(&domain) {
+        let mailbox = r
+            .senders
+            .mailbox
+            .as_ref()
+            .is_some_and(|m| m.domain == domain);
+        let name = if mailbox || r.senders.platforms.contains(&domain) {
             domain_name(&domain, r)
         } else {
             a.site

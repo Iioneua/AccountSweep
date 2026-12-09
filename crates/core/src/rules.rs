@@ -27,6 +27,9 @@ pub enum Category {
     /// Transactional notification (Gmail's "Updates"): statements, alerts,
     /// activity. Weaker sign of an account.
     Notification,
+    /// A notice only account holders get: a new sign-in to the site, or an
+    /// update to its terms or privacy policy.
+    AccountNotice,
     /// Security alert from an account provider.
     SecurityAlert,
     /// Newsletter or digest.
@@ -37,12 +40,13 @@ pub enum Category {
 
 impl Category {
     /// All categories.
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Welcome,
         Category::PasswordReset,
         Category::Receipt,
         Category::Subscription,
         Category::Notification,
+        Category::AccountNotice,
         Category::SecurityAlert,
         Category::Newsletter,
         Category::Other,
@@ -56,6 +60,7 @@ impl Category {
             Category::Receipt => "receipt",
             Category::Subscription => "subscription",
             Category::Notification => "notification",
+            Category::AccountNotice => "account_notice",
             Category::SecurityAlert => "security_alert",
             Category::Newsletter => "newsletter",
             Category::Other => "other",
@@ -154,6 +159,43 @@ pub struct Senders {
     /// Site domain → brand name, for brands a domain doesn't spell
     /// ("GitHub", "Hack The Box").
     pub names: BTreeMap<String, String>,
+    /// The provider of the searched mailbox: mail from its own services is
+    /// the user's own account, not a sign-up.
+    pub mailbox: Option<Mailbox>,
+    /// Exact sender address → a service of the site worth its own item.
+    pub services: BTreeMap<String, Service>,
+}
+
+/// The account whose mailbox is searched (Gmail: the Google account).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mailbox {
+    /// Site domain of the mailbox provider (after aliases).
+    pub domain: String,
+    /// Name of its item, saying it is the searched account.
+    pub site: String,
+}
+
+/// A service with its own item, though its sender shares the site's domain
+/// (Google One, from `googleone-noreply@google.com`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// Exact sender address, lowercase.
+    pub address: String,
+    /// Item name.
+    pub site: String,
+    /// Category of all its mail, whatever search found it.
+    pub category: Category,
+}
+
+impl Mailbox {
+    /// Whether the item with this name, domain and provider is the
+    /// mailbox's own account (not one of its services, connected apps or
+    /// sign-ins).
+    pub fn is_item(&self, site: &str, domain: Option<&str>, provider: Option<&str>) -> bool {
+        provider.is_none() && domain == Some(self.domain.as_str()) && site == self.site
+    }
 }
 
 /// A subject phrase list for one category.
@@ -225,6 +267,10 @@ struct SendersFile {
     named_by_address: Vec<String>,
     aliases: BTreeMap<String, String>,
     names: BTreeMap<String, String>,
+    #[serde(default)]
+    mailbox: Option<Mailbox>,
+    #[serde(default)]
+    service: Vec<Service>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +391,56 @@ impl Rules {
                 ));
             }
         }
+        let item_name_ok = |name: &str| {
+            name.trim() == name && (1..=MAX_BRAND_NAME_LEN).contains(&name.chars().count())
+        };
+        if let Some(m) = &s.mailbox {
+            if !is_query_safe_domain(&m.domain) {
+                return Err(format!(
+                    "senders.toml: mailbox domain '{}' must be a lowercase domain ([a-z0-9.-])",
+                    m.domain
+                ));
+            }
+            if !item_name_ok(&m.site) {
+                return Err(format!(
+                    "senders.toml: mailbox site must be 1-{MAX_BRAND_NAME_LEN} characters without surrounding spaces"
+                ));
+            }
+        }
+        let mut services = BTreeMap::new();
+        for service in s.service {
+            let valid_address = service
+                .address
+                .split_once('@')
+                .is_some_and(|(local, host)| {
+                    !local.is_empty()
+                        && local.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"._+-".contains(&b)
+                        })
+                        && is_query_safe_domain(host)
+                });
+            if !valid_address {
+                return Err(format!(
+                    "senders.toml: service address '{}' must be a lowercase email address",
+                    service.address
+                ));
+            }
+            if !item_name_ok(&service.site) {
+                return Err(format!(
+                    "senders.toml: service site for '{}' must be 1-{MAX_BRAND_NAME_LEN} characters without surrounding spaces",
+                    service.address
+                ));
+            }
+            if services
+                .insert(service.address.clone(), service.clone())
+                .is_some()
+            {
+                return Err(format!(
+                    "senders.toml: service address '{}' is listed twice",
+                    service.address
+                ));
+            }
+        }
         for rule in &sub.category {
             if let Some(bad) = rule.contains.iter().find(|p| !is_lower_ascii_phrase(p)) {
                 return Err(format!(
@@ -383,6 +479,8 @@ impl Rules {
                 named_by_address: s.named_by_address.into_iter().collect(),
                 aliases: s.aliases,
                 names: s.names,
+                mailbox: s.mailbox,
+                services,
             },
             categories: sub.category,
             alerts: sub.alert,
@@ -566,6 +664,59 @@ mod tests {
             }
         }
         assert!(checked >= 1, "social_signins is a full-text search");
+    }
+
+    #[test]
+    fn mailbox_and_services_are_validated() {
+        let parse = |extra: &str| {
+            let senders = format!(
+                "freemail = []\nrelays = []\nplatforms = []\nnamed_by_address = []\n[aliases]\n[names]\n{extra}"
+            );
+            Rules::parse(QUERIES_TOML, &senders, SUBJECTS_TOML)
+        };
+        let service = |address: &str, site: &str| {
+            format!(
+                "[[service]]\naddress = \"{address}\"\nsite = \"{site}\"\ncategory = \"subscription\"\n"
+            )
+        };
+        assert!(parse("").is_ok(), "both are optional");
+        assert!(
+            parse("[mailbox]\ndomain = \"mail.example\"\nsite = \"Mail (this account)\"").is_ok()
+        );
+        assert!(parse("[mailbox]\ndomain = \"Mail.example\"\nsite = \"Mail\"").is_err());
+        assert!(parse("[mailbox]\ndomain = \"mail.example\"\nsite = \"\"").is_err());
+
+        let r = parse(&service("plus-noreply@mail.example", "Mail Plus")).expect("valid");
+        assert_eq!(
+            r.senders.services["plus-noreply@mail.example"].site,
+            "Mail Plus"
+        );
+        for bad in [
+            "mail.example",
+            "Plus@mail.example",
+            "plus@",
+            "pl us@mail.example",
+        ] {
+            assert!(parse(&service(bad, "Mail Plus")).is_err(), "{bad}");
+        }
+        assert!(parse(&service("plus@mail.example", " Mail Plus")).is_err());
+        let twice = service("plus@mail.example", "A") + &service("plus@mail.example", "B");
+        assert!(parse(&twice).is_err());
+    }
+
+    #[test]
+    fn the_embedded_mailbox_is_gmail_s_google_account() {
+        let r = rules();
+        let m = r.senders.mailbox.as_ref().expect("mailbox");
+        assert_eq!(m.domain, "google.com");
+        assert!(m.is_item(&m.site, Some("google.com"), None));
+        assert!(!m.is_item("Google One", Some("google.com"), None));
+        assert!(!m.is_item(&m.site, Some("google.com"), Some("google")));
+        // The services so far are Google's own, each with its own name.
+        for (address, service) in &r.senders.services {
+            assert!(address.ends_with("@google.com"), "{address}");
+            assert_ne!(service.site, m.site);
+        }
     }
 
     #[test]

@@ -212,8 +212,9 @@ fn cmd(args: &[&str]) -> Vec<String> {
 }
 
 /// Gmail queries still to run, in pack order: queries not yet run, and
-/// discovery queries whose last round filled `max_results` and still found
-/// new items (so another round, excluding those senders, is worth it).
+/// discovery queries whose last round was full (see [`is_full_round`]) and
+/// still found new items (so another round, excluding those senders, is
+/// worth it).
 pub fn pending_queries(store: &Store) -> Result<Vec<&'static Query>> {
     let runs = store.query_runs()?;
     Ok(rules()
@@ -224,11 +225,19 @@ pub fn pending_queries(store: &Store) -> Result<Vec<&'static Query>> {
             Some(run) => {
                 q.exclude_known
                     && run.rounds < q.rounds
-                    && run.last_received >= q.max_results
+                    && is_full_round(run.last_received, q.max_results)
                     && run.last_new_items > 0
             }
         })
         .collect())
+}
+
+/// Whether a round that returned `received` results may have left more
+/// behind: from 3/4 of `max_results` on (D121). The Gmail connector often
+/// returns fewer results than asked for even when more match (32 of 40 on
+/// real mail), so only a clearly short round shows the search is done.
+pub fn is_full_round(received: u32, max_results: u32) -> bool {
+    u64::from(received) * 4 >= u64::from(max_results) * 3
 }
 
 /// `q` restricted to senders not in `domains`: `(q) -from:(a OR b ...)`,

@@ -51,15 +51,17 @@ impl AccountType {
     }
 
     /// The type implied by a set of email categories (for site items).
-    /// Notifications suggest an account, but payments say more: a site with
-    /// receipts and notifications is a subscription.
+    /// Notifications and account notices suggest an account, but payments
+    /// say more: a site with receipts and notifications is a subscription.
     pub fn from_categories<'a>(categories: impl IntoIterator<Item = &'a Category>) -> Self {
         let mut best = AccountType::Newsletter;
         for c in categories {
             match c {
                 Category::Welcome | Category::PasswordReset => return AccountType::Account,
                 Category::Receipt | Category::Subscription => best = AccountType::Subscription,
-                Category::Notification if best == AccountType::Newsletter => {
+                Category::Notification | Category::AccountNotice
+                    if best == AccountType::Newsletter =>
+                {
                     best = AccountType::Account;
                 }
                 _ => {}
@@ -86,6 +88,7 @@ pub fn site_confidence<'a>(categories: impl IntoIterator<Item = &'a Category>) -
             Category::PasswordReset => 85,
             Category::Receipt => 80,
             Category::Subscription => 75,
+            Category::AccountNotice => 75,
             Category::SecurityAlert => 70,
             Category::Notification => 60,
             Category::Other => 40,

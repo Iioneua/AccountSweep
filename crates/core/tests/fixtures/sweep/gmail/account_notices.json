@@ -1,0 +1,10 @@
+{
+  "schema": "accountsweep.ingest.gmail_headers.v1",
+  "query_id": "account_notices",
+  "items": [
+    {
+      "message_id": "199f3c2b1a02b7e1",
+      "from": "Example Magazine <no-reply@notices.magazine.example>"
+    }
+  ]
+}

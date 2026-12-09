@@ -31,7 +31,7 @@ You need an agent with a **Gmail connector** and a **browser connector**, for ex
 
 The agent installs the tool, checks the release checksum, and walks you through it:
 
-1. It searches your Gmail for sign-up, receipt, password-reset and security-alert emails, notifications and newsletters. It uses a fixed set of searches defined by the tool and reads only sender, subject and date.
+1. It searches your Gmail for sign-up, receipt, password-reset and security-alert emails, account notices (new sign-ins, terms updates), notifications and newsletters. It uses a fixed set of searches defined by the tool and reads only sender, subject and date.
 2. It reads your Google and Microsoft "connected apps" and "devices" pages in your browser, if you agree.
 3. The tool groups everything by site, checks each site against [Have I Been Pwned](https://haveibeenpwned.com)'s public breach list (free, no key). Recent breach news is a separate check you can ask for afterwards.
 4. You get a short numbered list in chat with a recommendation and a reason for each item. Reply with what you want, e.g. `3 logout, 7 revoke`.

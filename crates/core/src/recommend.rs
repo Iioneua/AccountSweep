@@ -114,6 +114,9 @@ pub struct Rule {
     pub idle_months: Option<u32>,
     /// Whether the opt-in news check found recent security news.
     pub news: Option<bool>,
+    /// Whether the item is the searched mailbox's own account (Gmail: the
+    /// Google account).
+    pub mailbox: Option<bool>,
 }
 
 impl Rule {
@@ -125,6 +128,7 @@ impl Rule {
             || self.breach_when.is_some()
             || self.idle_months.is_some()
             || self.news.is_some()
+            || self.mailbox.is_some()
     }
 
     /// Whether `{name}` can be filled for every item this rule matches.
@@ -361,6 +365,9 @@ fn matches<'a>(
     if rule.news.is_some_and(|news| news == a.news.is_empty()) {
         return None;
     }
+    if rule.mailbox.is_some_and(|mailbox| mailbox != is_mailbox(a)) {
+        return None;
+    }
     if let Some(months) = rule.idle_months {
         let cutoff = months_before(today, months);
         if activity.is_some_and(|d| d >= cutoff) {
@@ -372,6 +379,15 @@ fn matches<'a>(
         Some(kind) => Some(a.breaches.iter().find(|b| breach_fits(rule, kind, b, a))?),
     };
     Some(Found { breach })
+}
+
+/// Whether `a` is the searched mailbox's own account item.
+fn is_mailbox(a: &Account) -> bool {
+    rules()
+        .senders
+        .mailbox
+        .as_ref()
+        .is_some_and(|m| m.is_item(&a.site, a.domain.as_deref(), a.provider.as_deref()))
 }
 
 /// Whether one of the item's breaches meets the rule's breach conditions.

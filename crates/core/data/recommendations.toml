@@ -42,6 +42,8 @@
 #                first_seen counts as after (the account may be older)
 #   news         true or false: the opt-in news check found recent security
 #                news naming the site (or, for a publication, its platform)
+#   mailbox      true or false: the item is the searched mailbox's own account
+#                (Gmail: the Google account; `[mailbox]` in senders.toml)
 #   idle_months  no sign of use in this many months. Unknown counts as idle.
 #                Use is the last email from the site; for a connected app,
 #                the last notice about it or the last email from the site
@@ -114,6 +116,15 @@ short = "sign-in on {last_seen}"
 action = "review"
 types = ["sign_in"]
 say = "{provider} reported a sign-in ({site}) on {last_seen}. If it wasn't you, sign that device out in your {provider} account and change your password."
+
+# Before DORMANT: the searched account is never "dormant" (its own mail may
+# simply be quiet), and deleting it would delete the mailbox (D122).
+[[rule]]
+code = "MAILBOX_ACCOUNT"
+short = "the account being checked"
+action = "keep"
+mailbox = true
+say = "This is the Google account whose Gmail I searched; mail from its own services (Google One, Firebase, family group and the like) is grouped here. It isn't a sign-up to clean up. Its connected apps and sign-ins are listed separately."
 
 [[rule]]
 code = "DORMANT"

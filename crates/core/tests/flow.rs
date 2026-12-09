@@ -264,7 +264,8 @@ fn every_fixture_item_gets_a_recommendation() {
         ("Example Deals (newsletter)", "OK"),
         ("Example Game (account)", "DORMANT"),
         ("Example Letters (newsletter)", "OK"),
-        ("Example Magazine (newsletter)", "OK"),
+        // Marketing mail plus a terms update: an account (D120).
+        ("Example Magazine (account)", "OK"),
         ("Example News (newsletter)", "OK"),
         // The site was last active 2024-08-14, so the app it signs in with
         // counts as used then: still more than 12 months ago.
@@ -1078,6 +1079,87 @@ fn a_full_page_with_new_senders_earns_another_round() {
 }
 
 #[test]
+fn a_round_three_quarters_full_counts_as_full() {
+    // The connector often returns fewer results than asked for although
+    // more match (32 of 40 on real mail), so 3/4 of the cap earns another
+    // round, and less doesn't (D121).
+    let updates = rules().query("updates").expect("updates");
+    let three_quarters = updates.max_results * 3 / 4;
+    assert!(flow::is_full_round(three_quarters, updates.max_results));
+    assert!(!flow::is_full_round(
+        three_quarters - 1,
+        updates.max_results
+    ));
+
+    let (_home, store) = consented("round-three-quarters");
+    ingest_plain_searches(&store);
+    let page = full_page("updates", "upd", three_quarters);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
+    assert_eq!(connector_queries(&store)[0].id, "updates");
+
+    let (_home, store) = consented("round-short");
+    ingest_plain_searches(&store);
+    let page = full_page("updates", "upd", three_quarters - 1);
+    ingest::ingest(&store, Kind::GmailHeaders, &page).expect("round 1");
+    assert_eq!(connector_queries(&store)[0].id, "newsletters");
+}
+
+#[test]
+fn the_searched_gmail_account_is_named_kept_and_its_google_one_listed() {
+    let (_home, store) = consented("mailbox");
+    // Real Google senders (2026-12): its own services' welcome mail, years
+    // old, which alone would make the item look dormant.
+    let page = r#"{"schema":"accountsweep.ingest.gmail_headers.v1","query_id":"signups","items":[
+        {"message_id":"<m1@google.com>","from":"families-noreply@google.com","date":"2015-03-01T10:00:00Z"},
+        {"message_id":"<m2@google.com>","from":"firebase-no-reply@google.com","date":"2016-05-01T10:00:00Z"},
+        {"message_id":"<m3@google.com>","from":"Google One <googleone-noreply@google.com>","date":"2025-11-28T10:00:00Z"}]}"#;
+    ingest::ingest(&store, Kind::GmailHeaders, page).expect("ingest");
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+    assert_eq!(accounts.len(), 2, "{accounts:#?}");
+    let find = |site: &str| {
+        accounts
+            .iter()
+            .find(|a| a.site == site)
+            .unwrap_or_else(|| panic!("missing {site}: {accounts:#?}"))
+    };
+
+    // The Google account itself: named as the searched account, kept, and
+    // never suggested for deletion as dormant (D122).
+    let mailbox = find("Google (this Gmail account)");
+    assert_eq!(mailbox.kind, AccountType::Account);
+    assert_eq!(mailbox.domain.as_deref(), Some("google.com"));
+    let rec = mailbox.recommendation.as_ref().expect("one");
+    assert_eq!(
+        (rec.code.as_str(), rec.action),
+        ("MAILBOX_ACCOUNT", recommend::Action::Keep)
+    );
+    assert!(rec.say.contains("whose Gmail I searched"), "{}", rec.say);
+
+    // Google One: its own item, a subscription whatever search found it.
+    let one = find("Google One");
+    assert_eq!(
+        (one.kind, one.domain.as_deref()),
+        (AccountType::Subscription, Some("google.com"))
+    );
+    assert_eq!(one.evidence.get("subscription").copied(), Some(1));
+    assert_ne!(
+        one.recommendation.as_ref().expect("one").code,
+        "MAILBOX_ACCOUNT"
+    );
+
+    // The news check searches Google by its brand name.
+    let sites = news::sites(&store).expect("sites");
+    assert_eq!(
+        sites
+            .iter()
+            .map(|s| (s.domain.as_str(), s.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("google.com", "Google")]
+    );
+}
+
+#[test]
 fn a_short_or_stale_round_ends_the_search() {
     let (_home, store) = consented("short-round");
     ingest_plain_searches(&store);
@@ -1377,8 +1459,19 @@ fn grouping_and_classification_match_expectations() {
         find("Example Cloud").domain.as_deref(),
         Some("cloud.example")
     );
-    // Promotions / unsubscribe: newsletters, relay mail included.
-    assert_eq!(find("Example Magazine").kind, AccountType::Newsletter);
+    // Promotions / unsubscribe: newsletters, relay mail included. A site
+    // that also sent an account notice (a terms update) is an account, as
+    // sure as a notice makes it (D120).
+    let magazine = find("Example Magazine");
+    assert_eq!(
+        (magazine.kind, magazine.confidence),
+        (AccountType::Account, 80)
+    );
+    assert_eq!(
+        magazine.evidence.get("account_notice").copied(),
+        Some(1),
+        "{magazine:#?}"
+    );
     let deals = find("Example Deals");
     assert_eq!(
         (deals.kind, deals.domain.as_deref()),

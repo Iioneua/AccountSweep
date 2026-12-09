@@ -265,7 +265,34 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
             continue;
         }
 
-        let (key, site, domain) = match classify_sender(&sender, r) {
+        // A service with its own item (Google One): all its mail counts as
+        // the service's category, whatever search found it (D122). The
+        // address only picks the item; it isn't stored.
+        let address = format!("{}@{}", sender.local, sender.host);
+        if let Some(service) = r.senders.services.get(&address) {
+            let domain = r
+                .senders
+                .aliases
+                .get(&sender_domain)
+                .cloned()
+                .unwrap_or_else(|| sender_domain.clone());
+            let key = format!("site|{domain}|service|{}", service.site.to_lowercase());
+            sightings.push(NewSighting {
+                account_id: account_id(&key),
+                site: service.site.clone(),
+                domain: Some(domain),
+                kind: AccountType::from_categories(&[service.category]),
+                label: None,
+                provider: None,
+                category: service.category,
+                seen_on,
+                sender_domain,
+                message_hash,
+            });
+            continue;
+        }
+
+        let (key, mut site, domain) = match classify_sender(&sender, r) {
             SenderClass::Personal => {
                 report.ignored_personal += 1;
                 continue;
@@ -283,6 +310,13 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
                 site,
             } => (format!("site|{platform}|{key}"), site, Some(platform)),
         };
+        // The searched mailbox's own provider: mail from its services is the
+        // user's own account, and the name says so (D122).
+        if let Some(m) = &r.senders.mailbox
+            && key == format!("site|{}", m.domain)
+        {
+            site.clone_from(&m.site);
+        }
         let category =
             subject
                 .and_then(|s| classify_subject(s, r))
