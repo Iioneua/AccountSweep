@@ -117,6 +117,9 @@ pub struct Rule {
     /// Whether the item is the searched mailbox's own account (Gmail: the
     /// Google account).
     pub mailbox: Option<bool>,
+    /// For a named connected app or device: whether its provider's page
+    /// listed it at the last read (no match when the page was never read).
+    pub listed: Option<bool>,
 }
 
 impl Rule {
@@ -129,6 +132,7 @@ impl Rule {
             || self.idle_months.is_some()
             || self.news.is_some()
             || self.mailbox.is_some()
+            || self.listed.is_some()
     }
 
     /// Whether `{name}` can be filled for every item this rule matches.
@@ -368,6 +372,9 @@ fn matches<'a>(
     if rule.mailbox.is_some_and(|mailbox| mailbox != is_mailbox(a)) {
         return None;
     }
+    if rule.listed.is_some_and(|listed| a.on_page != Some(listed)) {
+        return None;
+    }
     if let Some(months) = rule.idle_months {
         let cutoff = months_before(today, months);
         if activity.is_some_and(|d| d >= cutoff) {
@@ -577,6 +584,7 @@ mod tests {
             label: None,
             provider: None,
             signed_in_with: None,
+            on_page: None,
             confidence: 90,
             first_seen: Some(first.into()),
             last_seen: Some(last.into()),
@@ -597,6 +605,7 @@ mod tests {
             label: label.map(String::from),
             provider: Some(provider.into()),
             signed_in_with: None,
+            on_page: None,
             confidence: 85,
             first_seen: Some(last.into()),
             last_seen: Some(last.into()),

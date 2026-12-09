@@ -54,6 +54,9 @@ pub enum Event {
     ChoicesReset,
     /// What happened to an approved step (item + action; detail: the result).
     ResultMarked,
+    /// The tool re-read the page after a revoke (item + action; detail:
+    /// `done_verified`, `failed`, or `unchecked` when it couldn't read it).
+    ResultVerified,
 }
 
 impl Event {
@@ -72,6 +75,7 @@ impl Event {
             Event::NothingChosen => "nothing_chosen",
             Event::ChoicesReset => "choices_reset",
             Event::ResultMarked => "result_marked",
+            Event::ResultVerified => "result_verified",
         }
     }
 }

@@ -1,35 +1,33 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:accountsweep:schema:ingest-page-items:v1",
-  "title": "Items read from an account page by the agent",
-  "description": "stdin for `accountsweep ingest --kind <kind>` after a browser_read instruction: connected apps or devices listed on a Google or Microsoft account page.",
+  "title": "Names read from an account page by the agent",
+  "description": "stdin for `accountsweep ingest --kind <kind>` after a browser_read instruction: the names of the connected apps or devices listed on a Google or Microsoft account page, and whether the page could be read at all. Nothing else from the page is accepted.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "kind", "url", "items"],
+  "required": ["schema", "kind", "status", "items"],
   "properties": {
     "schema": { "const": "accountsweep.ingest.page_items.v1" },
     "kind": { "$ref": "#/$defs/kind" },
-    "url": { "type": "string", "pattern": "^https://[^\\s/]+(/\\S*)?$", "maxLength": 500 },
+    "status": {
+      "description": "read: items are the page's list. sign_in: the page asked to sign in (the agent never signs in). different_account: it showed another account than the user's. unavailable: it didn't load or showed no list.",
+      "enum": ["read", "sign_in", "different_account", "unavailable"]
+    },
     "items": {
       "type": "array",
-      "maxItems": 500,
+      "maxItems": 200,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["name"],
         "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 200 },
-          "detail": { "type": "string", "maxLength": 500 },
-          "last_activity": { "type": "string", "maxLength": 100 },
-          "access": {
-            "type": "array",
-            "maxItems": 20,
-            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
-          }
+          "name": { "type": "string", "minLength": 1, "maxLength": 200 }
         }
       }
     }
   },
+  "if": { "properties": { "status": { "not": { "const": "read" } } } },
+  "then": { "properties": { "items": { "maxItems": 0 } } },
   "$defs": {
     "kind": { "enum": ["google_connections", "google_devices", "microsoft_apps", "microsoft_devices"] }
   }

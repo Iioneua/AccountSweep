@@ -1,0 +1,13 @@
+{
+  "schema": "accountsweep.ingest.page_items.v1",
+  "kind": "google_connections",
+  "status": "different_account",
+  "items": [
+    {
+      "name": "Example Notes"
+    },
+    {
+      "name": "Example Game"
+    }
+  ]
+}

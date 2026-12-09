@@ -138,7 +138,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "enum": ["name", "detail", "last_activity", "access"] }
+          "items": { "enum": ["name"] }
         },
         "ingest_with": { "$ref": "#/$defs/command" }
       }

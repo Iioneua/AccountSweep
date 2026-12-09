@@ -16,6 +16,7 @@ use accountsweep_core::model::{Account, Breach};
 use accountsweep_core::net::Https;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
+use accountsweep_core::pages;
 use accountsweep_core::recipes;
 use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::report;
@@ -77,9 +78,14 @@ enum Command {
     },
     /// Read data the agent collected (JSON on stdin).
     Ingest {
-        /// What the input is: `gmail_headers`.
+        /// What the input is: `gmail_headers`, or an account page
+        /// (`google_connections`, `google_devices`, `microsoft_apps`,
+        /// `microsoft_devices`).
         #[arg(long)]
         kind: String,
+        /// For a page read that checks a revoke: the item (from the step).
+        #[arg(long)]
+        verify: Option<String>,
     },
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
@@ -449,24 +455,61 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 },
             )
         }
-        Command::Ingest { kind } => {
-            let kind = Kind::parse(kind)?;
+        Command::Ingest { kind, verify } => {
+            let page = match Kind::parse(kind)? {
+                Kind::Page(page) => page,
+                Kind::GmailHeaders if verify.is_some() => {
+                    return Err(Error::coded(
+                        ErrorCode::InvalidAnswer,
+                        "--verify goes only with an account page kind",
+                    ));
+                }
+                gmail => {
+                    let store = open_store(cli)?;
+                    let input = read_stdin_limited()?;
+                    let report = ingest::ingest(&store, gmail, &input)?;
+                    return Output::same(
+                        format!(
+                            "Stored {} new of {} received (ignored: {} personal, {} unreadable, {} alerts without subject). {} items in total; {} searches left.",
+                            report.stored,
+                            report.received,
+                            report.ignored_personal,
+                            report.ignored_unparsed,
+                            report.ignored_no_subject,
+                            report.items_total,
+                            report.queries_left
+                        ),
+                        &report,
+                    );
+                }
+            };
             let store = open_store(cli)?;
             let input = read_stdin_limited()?;
-            let report = ingest::ingest(&store, kind, &input)?;
-            Output::same(
-                format!(
-                    "Stored {} new of {} received (ignored: {} personal, {} unreadable, {} alerts without subject). {} items in total; {} searches left.",
-                    report.stored,
-                    report.received,
-                    report.ignored_personal,
-                    report.ignored_unparsed,
-                    report.ignored_no_subject,
-                    report.items_total,
-                    report.queries_left
-                ),
-                &report,
-            )
+            let report = pages::ingest_page(
+                &store,
+                page,
+                &input,
+                verify.as_deref(),
+                time::OffsetDateTime::now_utc(),
+            )?;
+            let mut human = format!(
+                "Page {}: {}; {} listed, {} new.",
+                page.as_str(),
+                report.status.as_str(),
+                report.listed,
+                report.new_items
+            );
+            for say in report
+                .say
+                .iter()
+                .chain(report.verified.as_ref().map(|v| &v.say))
+            {
+                human.push_str(&format!(
+                    "
+{say}"
+                ));
+            }
+            Output::same(human, &report)
         }
         Command::Breaches => {
             let store = open_store(cli)?;
@@ -1269,6 +1312,10 @@ fn human_instruction(i: &Instruction) -> String {
                 card.results.join("|")
             )
         }
+        Step::BrowserRead { url, .. } => format!(
+            "Next step: your AI agent reads the names listed on {url} in your browser and passes them to `accountsweep ingest`.
+Ask your agent to continue the sweep, or run `accountsweep skip browser` to go on without your browser."
+        ),
         Step::ConnectorRead { queries, .. } => format!(
             "Next step: your AI agent searches your Gmail with its connector ({} searches) and passes the results to `accountsweep ingest`.\nAsk your agent to continue the sweep, or run `accountsweep skip gmail` to skip Gmail.",
             queries.len()

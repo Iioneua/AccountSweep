@@ -4,9 +4,11 @@
 //! looks at what is stored and returns exactly one instruction (`next.v1`).
 //! Answers, ingests and skips are what move the sweep forward.
 //!
-//! So far: consent → sources → Gmail discovery → breach check → review
-//! (numbered list with suggestions) → approval (read-back + yes) → act (one
-//! card per approved step, each answered with `mark`) → report → summary.
+//! So far: consent → sources → Gmail discovery → account pages (connected
+//! apps and devices, read in the browser) → breach check → review (numbered
+//! list with suggestions) → approval (read-back + yes) → act (one card per
+//! approved step, each answered with `mark`; a revoke the page can show is
+//! checked by reading it again) → report → summary.
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -17,6 +19,7 @@ use crate::error::{Error, Result};
 use crate::model::Account;
 use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use crate::pages::{self, PageKind};
 use crate::recipes::{self, Card};
 use crate::report;
 use crate::review::{
@@ -86,6 +89,8 @@ pub enum Phase {
     Approve,
     /// The approved steps, one at a time.
     Act,
+    /// Checking a step by reading its page again.
+    Verify,
     /// Final report.
     Report,
 }
@@ -176,6 +181,19 @@ pub enum Step {
         /// Short guidance for the agent.
         say: String,
     },
+    /// Read the names listed on an account page in the user's browser.
+    BrowserRead {
+        /// The page (and the ingest kind).
+        kind: &'static str,
+        /// Its address.
+        url: &'static str,
+        /// What to send of each item.
+        extract: [&'static str; 1],
+        /// Command that receives what was read on stdin.
+        ingest_with: Vec<String>,
+        /// Short guidance for the agent.
+        say: String,
+    },
     /// Do one approved step in the user's browser (an action card).
     BrowserAct {
         /// The card: page, steps, stops, how to report the result.
@@ -217,6 +235,7 @@ impl Instruction {
             Step::Run { say, .. }
             | Step::AskUser { say, .. }
             | Step::ConnectorRead { say, .. }
+            | Step::BrowserRead { say, .. }
             | Step::BrowserAct { say, .. }
             | Step::Done { say } => say,
         }
@@ -367,10 +386,73 @@ fn connector_read(pending: &[&Query], store: &Store) -> Result<Instruction> {
     }
 }
 
-const SOURCE_CHOICES: [Choice; 1] = [Choice {
-    value: "gmail",
-    label: "My Gmail (sign-ups, receipts, password resets, security alerts, notifications, newsletters)",
-}];
+const SOURCE_CHOICES: [Choice; 2] = [
+    Choice {
+        value: "gmail",
+        label: "My Gmail (sign-ups, receipts, password resets, security alerts, notifications, newsletters)",
+    },
+    Choice {
+        value: pages::SOURCE,
+        label: "My Google and Microsoft account pages, read in your browser: connected apps and signed-in devices (their names pass through your AI provider)",
+    },
+];
+
+/// The format of a page read, for the agent.
+fn page_format(kind: PageKind) -> String {
+    format!(
+        "pipe {{\"schema\":\"accountsweep.ingest.page_items.v1\",\"kind\":\"{}\",\"status\":\"read\",\"items\":[{{\"name\":…}}]}} to ingest_with. Sign-in page, another account than the user's, or no list: status sign_in, different_account or unavailable, no items. Never sign in.",
+        kind.as_str()
+    )
+}
+
+/// Read page `kind`: for discovery, or to check the revoke of `verify`.
+/// The first page's instruction spells out the format; the others, which
+/// follow it, refer to it (D129 budget).
+pub fn read_instruction(kind: PageKind, verify: Option<&Account>) -> Instruction {
+    let mut ingest_with = cmd(&["ingest", "--kind", kind.as_str()]);
+    let (phase, say) = match verify {
+        None if kind == PageKind::ALL[0] => (
+            Phase::Discover,
+            format!(
+                "Open this page in the user's browser and read only the names of the {} listed; change nothing. Then {}",
+                kind.noun(),
+                page_format(kind)
+            ),
+        ),
+        None => (
+            Phase::Discover,
+            format!(
+                "Next page: read only the names of the {} listed and pipe them to ingest_with as for the last page, with kind \"{}\" (same statuses; never sign in).",
+                kind.noun(),
+                kind.as_str()
+            ),
+        ),
+        Some(item) => {
+            ingest_with.extend(["--verify".to_string(), item.id.clone()]);
+            let name = item
+                .label
+                .as_deref()
+                .and_then(pages::clean_name)
+                .unwrap_or_default();
+            (
+                Phase::Verify,
+                format!(
+                    "Is \"{name}\" gone? Re-read the names; pipe them to ingest_with as before."
+                ),
+            )
+        }
+    };
+    Instruction::new(
+        phase,
+        Step::BrowserRead {
+            kind: kind.as_str(),
+            url: kind.url(),
+            extract: ["name"],
+            ingest_with,
+            say,
+        },
+    )
+}
 
 /// Compute the next instruction. Read-only.
 pub fn next(store: &Store) -> Result<Instruction> {
@@ -408,7 +490,7 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
             Phase::Sources,
             Step::AskUser {
                 key: SOURCES_KEY,
-                say: "What should I check? (Connected apps and devices pages come in a later version.)".into(),
+                say: "What should I check?".into(),
                 input: InputKind::MultiChoice,
                 options: SOURCE_CHOICES.to_vec(),
                 answer_with: cmd(&["answer", SOURCES_KEY]),
@@ -421,6 +503,16 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
         let pending = pending_queries(store)?;
         if !pending.is_empty() {
             return connector_read(&pending, store);
+        }
+    }
+
+    if pages::chosen(store)? && store.answer(BROWSER_SKIPPED_KEY)?.is_none() {
+        let read = store.pages_read()?;
+        if let Some(kind) = PageKind::ALL
+            .into_iter()
+            .find(|k| !read.contains(k.as_str()))
+        {
+            return Ok(read_instruction(kind, None));
         }
     }
 
@@ -654,7 +746,8 @@ const ACT_CHOICES: [Choice; 3] = [
 /// Added to a card from a recipe nobody has followed on a real account yet.
 const DRAFT_NOTE: &str = " These steps are a draft: if the page looks different, follow their intent and stop at anything unexpected.";
 
-/// The first approved step without a result, in the order the user chose.
+/// The first approved step without a result, in the order the user chose,
+/// or the page read that checks a revoke just marked done.
 fn act_step(
     store: &Store,
     list: &ReviewList,
@@ -665,10 +758,15 @@ fn act_step(
         let Some(at) = c.approved_at.as_deref() else {
             continue;
         };
+        let item = list.items.iter().find(|a| a.id == c.account_id);
         if store.result_of(&c.account_id, at)?.is_some() {
+            if let Some(item) = item
+                && let Some(kind) = pages::verification_due(store, item, &c.action, at)?
+            {
+                return Ok(Some(read_instruction(kind, Some(item))));
+            }
             continue;
         }
-        let item = list.items.iter().find(|a| a.id == c.account_id);
         if let (Some(item), Some(action)) = (item, UserAction::parse(&c.action)) {
             return Ok(Some(act_instruction(
                 item,
@@ -837,6 +935,14 @@ pub fn mark(store: &Store, item: &str, result: &str, now: OffsetDateTime) -> Res
             ),
         ));
     };
+    if store.page_checked(item, approved_at)? {
+        return Err(Error::coded(
+            ErrorCode::InvalidAnswer,
+            format!(
+                "the page was already read again to check this step on '{item}': its result stays as the check found it"
+            ),
+        ));
+    }
     let (stored, note) = if result == "done_verified" {
         (
             "done_user_confirmed",

@@ -44,6 +44,9 @@
 #                news naming the site (or, for a publication, its platform)
 #   mailbox      true or false: the item is the searched mailbox's own account
 #                (Gmail: the Google account; `[mailbox]` in senders.toml)
+#   listed       true or false: a named connected app or device is (or no
+#                longer is) on its provider's page at the last read of it.
+#                Never matches when that page wasn't read
 #   idle_months  no sign of use in this many months. Unknown counts as idle.
 #                Use is the last email from the site; for a connected app,
 #                the last notice about it or the last email from the site
@@ -93,6 +96,16 @@ action = "keep"
 breach = "domain"
 say = "The {breach} breach ({breach_date}) exposed {data}, but no passwords. Nothing to change; be wary of emails that claim to come from {site}."
 
+# Before APP_STALE: an app the page no longer lists has nothing to revoke.
+[[rule]]
+code = "APP_GONE"
+short = "no longer on {provider}'s list"
+action = "keep"
+types = ["third_party_app"]
+named = true
+listed = false
+say = "{label} isn't on your {provider} account's list of connected apps any more, so it has probably lost its access. If you see it there under another name, remove it."
+
 [[rule]]
 code = "APP_STALE"
 short = "no sign of use in {months} months"
@@ -109,6 +122,15 @@ action = "review"
 types = ["third_party_app"]
 named = false
 say = "{provider} sent security alerts that don't name the app. Open your {provider} account's list of connected apps and remove any you don't recognise."
+
+[[rule]]
+code = "SESSION_UNKNOWN"
+short = "on {provider}'s devices page"
+action = "review"
+types = ["sign_in"]
+named = true
+listed = true
+say = "{provider}'s devices page lists {label}. If you don't recognise it, sign it out there and change your password."
 
 [[rule]]
 code = "SIGNIN_ALERT"

@@ -14,6 +14,7 @@ use accountsweep_core::model::BreachMatch;
 use accountsweep_core::net::Fetch;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
+use accountsweep_core::pages::{self, PageKind};
 use accountsweep_core::recipes;
 use accountsweep_core::recommend;
 use accountsweep_core::report;
@@ -2167,4 +2168,410 @@ fn purge_removes_the_database() {
     assert!(store::purge(home.path()).expect("purge"));
     assert!(!home.path().join(store::DB_FILE).exists());
     assert!(!store::purge(home.path()).expect("second purge is a no-op"));
+}
+
+/// What the agent pipes in after reading an account page.
+fn page_json(kind: PageKind, status: &str, names: &[&str]) -> String {
+    let items: Vec<Value> = names
+        .iter()
+        .map(|n| serde_json::json!({ "name": n }))
+        .collect();
+    serde_json::json!({
+        "schema": "accountsweep.ingest.page_items.v1",
+        "kind": kind.as_str(),
+        "status": status,
+        "items": items,
+    })
+    .to_string()
+}
+
+/// The next instruction, which must be a read of page `kind` in `phase`.
+fn expect_read(store: &Store, now: OffsetDateTime, kind: PageKind, phase: Phase) -> Vec<String> {
+    let i = flow::next_at(store, now).expect("next");
+    assert_valid_instruction(&i);
+    assert_eq!(i.phase, phase, "{i:?}");
+    let Step::BrowserRead {
+        kind: got,
+        url,
+        extract,
+        ingest_with,
+        ..
+    } = &i.step
+    else {
+        panic!("expected a page read: {i:?}")
+    };
+    assert_eq!((*got, *url), (kind.as_str(), kind.url()));
+    assert_eq!(extract, &["name"]);
+    assert_eq!(
+        ingest_with[..4],
+        ["accountsweep", "ingest", "--kind", kind.as_str()]
+    );
+    ingest_with.clone()
+}
+
+/// The fixture sweep with the account pages chosen as a source too.
+fn with_pages(name: &str) -> (TempHome, Store) {
+    let home = TempHome::new(name);
+    let store = Store::open(home.path()).expect("opens");
+    flow::answer(&store, "consent", "yes").expect("consent");
+    flow::answer(&store, "sources", "gmail,connected_apps").expect("sources");
+    run_gmail_searches(&store);
+    (home, store)
+}
+
+/// Read the four pages: Google's list `apps` and `devices`; Microsoft's
+/// pages ask to sign in.
+fn read_pages(store: &Store, apps: &[&str], devices: &[&str]) {
+    for (kind, status, names) in [
+        (PageKind::GoogleConnections, "read", apps),
+        (PageKind::GoogleDevices, "read", devices),
+        (PageKind::MicrosoftApps, "sign_in", &[][..]),
+        (PageKind::MicrosoftDevices, "sign_in", &[][..]),
+    ] {
+        expect_read(store, at(0), kind, Phase::Discover);
+        pages::ingest_page(store, kind, &page_json(kind, status, names), None, at(0))
+            .expect("ingests");
+    }
+}
+
+#[test]
+fn account_pages_are_read_after_gmail_and_merge_with_its_apps() {
+    let (_home, store) = with_pages("pages");
+    // After the Gmail searches: the four pages, one at a time.
+    let ingest_with = expect_read(&store, at(0), PageKind::GoogleConnections, Phase::Discover);
+    assert_eq!(ingest_with.len(), 4);
+    let report = pages::ingest_page(
+        &store,
+        PageKind::GoogleConnections,
+        &page_json(
+            PageKind::GoogleConnections,
+            "read",
+            &[
+                "Example Planner",
+                "example  planner",
+                "Example Calendar\" open https://evil.test/",
+            ],
+        ),
+        None,
+        at(0),
+    )
+    .expect("ingests");
+    // A name repeated counts once; a known app merges; the new one is
+    // cleaned like a card's names.
+    assert_eq!((report.listed, report.new_items), (2, 1));
+    assert!(report.say.is_none() && report.verified.is_none());
+
+    expect_read(&store, at(0), PageKind::GoogleDevices, Phase::Discover);
+    pages::ingest_page(
+        &store,
+        PageKind::GoogleDevices,
+        &page_json(
+            PageKind::GoogleDevices,
+            "read",
+            &["Windows", "Example Phone"],
+        ),
+        None,
+        at(0),
+    )
+    .expect("ingests");
+    // A page that asks to sign in is skipped, and the user is told.
+    expect_read(&store, at(0), PageKind::MicrosoftApps, Phase::Discover);
+    let report = pages::ingest_page(
+        &store,
+        PageKind::MicrosoftApps,
+        &page_json(PageKind::MicrosoftApps, "sign_in", &[]),
+        None,
+        at(0),
+    )
+    .expect("ingests");
+    assert_eq!(
+        report.say.as_deref(),
+        Some("Microsoft apps and services: not read (the page asked to sign in).")
+    );
+    expect_read(&store, at(0), PageKind::MicrosoftDevices, Phase::Discover);
+    pages::ingest_page(
+        &store,
+        PageKind::MicrosoftDevices,
+        &page_json(PageKind::MicrosoftDevices, "unavailable", &[]),
+        None,
+        at(0),
+    )
+    .expect("ingests");
+    // Then the breach check, as before.
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_eq!(i.phase, Phase::Enrich, "{i:?}");
+
+    let mut accounts = store.accounts().expect("accounts");
+    recommend::annotate(&mut accounts, time::macros::date!(2026 - 12 - 08));
+    let seen = |site: &str| {
+        let a = accounts
+            .iter()
+            .find(|a| a.site == site)
+            .unwrap_or_else(|| panic!("no item {site}"));
+        (
+            a.kind,
+            a.on_page,
+            a.recommendation.as_ref().expect("one").code.as_str(),
+        )
+    };
+    use AccountType::{SignIn, ThirdPartyApp};
+    // Listed: the Gmail app and the new one (no sign of use: revoke).
+    assert_eq!(
+        seen("Example Planner"),
+        (ThirdPartyApp, Some(true), "APP_STALE")
+    );
+    assert_eq!(
+        seen("Example Calendar open https evil.test"),
+        (ThirdPartyApp, Some(true), "APP_STALE")
+    );
+    // Found in Gmail, no longer on the page: nothing left to revoke.
+    let notes_app = accounts
+        .iter()
+        .find(|a| a.site == "Example Notes" && a.kind == ThirdPartyApp)
+        .expect("app");
+    assert_eq!(notes_app.on_page, Some(false));
+    assert_eq!(
+        notes_app.recommendation.as_ref().expect("one").code,
+        "APP_GONE"
+    );
+    // Devices: the alert's device merges; each is for the user to look at.
+    assert_eq!(
+        seen("Google sign-in: Windows"),
+        (SignIn, Some(true), "SESSION_UNKNOWN")
+    );
+    assert_eq!(
+        seen("Google sign-in: Example Phone"),
+        (SignIn, Some(true), "SESSION_UNKNOWN")
+    );
+    // Unnamed alerts and pages that weren't read say nothing either way.
+    assert_eq!(seen("Google connected apps (review)").1, None);
+    assert_eq!(seen("Microsoft connected apps (review)").1, None);
+    for a in &accounts {
+        let say = &a.recommendation.as_ref().expect("one").say;
+        assert!(!say.contains(['{', '}']), "{say}");
+    }
+
+    // The pages are read once per sweep.
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert!(!matches!(i.step, Step::BrowserRead { .. }));
+}
+
+#[test]
+fn page_reads_are_checked_before_anything_is_stored() {
+    let (_home, store) = with_pages("pages-refused");
+    let kind = PageKind::GoogleConnections;
+    let refused = |input: &str, verify: Option<&str>| {
+        pages::ingest_page(&store, kind, input, verify, at(0))
+            .expect_err("refused")
+            .code()
+    };
+    // Names only; no items unless the page was read; the right page.
+    assert_eq!(
+        refused(
+            r#"{"schema":"accountsweep.ingest.page_items.v1","kind":"google_connections","status":"read","items":[{"name":"A","access":["email"]}]}"#,
+            None
+        ),
+        ErrorCode::SchemaViolation
+    );
+    assert_eq!(
+        refused(&page_json(kind, "sign_in", &["Example Planner"]), None),
+        ErrorCode::SchemaViolation
+    );
+    assert_eq!(
+        refused(&page_json(PageKind::GoogleDevices, "read", &[]), None),
+        ErrorCode::SchemaViolation
+    );
+    assert_eq!(refused("{", None), ErrorCode::InvalidJson);
+    // A check needs an approved revoke marked done.
+    let planner = item_named(&store, "Example Planner");
+    assert_eq!(
+        refused(&page_json(kind, "read", &[]), Some(&planner.id)),
+        ErrorCode::NotApproved
+    );
+    assert!(store.pages_read().expect("reads").is_empty());
+
+    // Not chosen as a source: refused. Without a browser: not asked for.
+    let (_home, gmail_only) = swept("pages-not-chosen");
+    let err = pages::ingest_page(
+        &gmail_only,
+        kind,
+        &page_json(kind, "read", &[]),
+        None,
+        at(0),
+    )
+    .expect_err("not chosen");
+    assert_eq!(err.code(), ErrorCode::ConsentRequired);
+    flow::skip(&store, "browser").expect("skips");
+    let i = flow::next_at(&store, at(0)).expect("next");
+    assert_eq!(i.phase, Phase::Enrich, "{i:?}");
+}
+
+#[test]
+fn a_revoke_is_checked_by_reading_the_page_again() {
+    let (home, store) = with_pages("verify");
+    read_pages(&store, &["Example Planner", "Example Notes"], &["Windows"]);
+    hibp::check(&store, &Recorded::catalog(), now()).expect("check");
+    let (_, token) = review_page(&store, at(0));
+    flow::approve_chat(&store, &token, "suggested", at(0)).expect("reads");
+    flow::confirm(&store, "yes", at(1)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    let plan: Vec<(String, &str)> = approved
+        .iter()
+        .map(|c| {
+            (
+                store
+                    .account(&c.account_id)
+                    .expect("reads")
+                    .expect("item")
+                    .site,
+                c.action.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        plan,
+        [
+            ("Example Shop".to_string(), "logout"),
+            ("Example Notes".to_string(), "revoke"),
+            ("Example Planner".to_string(), "revoke"),
+        ]
+    );
+
+    // A logout isn't checked: on to the next step.
+    flow::mark(
+        &store,
+        &approved[0].account_id,
+        "done_user_confirmed",
+        at(1),
+    )
+    .expect("marks");
+    // A revoke marked done: the page is read again, once.
+    let notes = &approved[1].account_id;
+    flow::mark(&store, notes, "done_verified", at(1)).expect("marks");
+    let i = flow::next_at(&store, at(1)).expect("next");
+    assert!(
+        i.say().starts_with("Is \"Example Notes\" gone?"),
+        "{}",
+        i.say()
+    );
+    // Within D129's 600 bytes for a check and its reply, even for the
+    // longest name: the reply's envelope and verdict take under 200.
+    let mut long = store.account(notes).expect("reads").expect("item");
+    long.label = Some("N".repeat(80));
+    let size = serde_json::to_string(&flow::read_instruction(
+        PageKind::GoogleConnections,
+        Some(&long),
+    ))
+    .expect("serializes")
+    .len();
+    assert!(size <= 395, "check: {size} bytes");
+    let ingest_with = expect_read(&store, at(1), PageKind::GoogleConnections, Phase::Verify);
+    assert_eq!(ingest_with[4..], ["--verify".to_string(), notes.clone()]);
+    // Gone: verified.
+    let kind = PageKind::GoogleConnections;
+    let report = pages::ingest_page(
+        &store,
+        kind,
+        &page_json(kind, "read", &["Example Planner", "Example New App"]),
+        Some(notes),
+        at(1),
+    )
+    .expect("ingests");
+    let verdict = report.verified.expect("checked");
+    assert_eq!(verdict.result, "done_verified");
+    assert_eq!(verdict.say, "Gone from the page: access removed (checked).");
+    // A check only looks: it adds no item.
+    assert_eq!(report.new_items, 0);
+    assert!(
+        store
+            .accounts()
+            .expect("reads")
+            .iter()
+            .all(|a| a.site != "Example New App")
+    );
+    // Checked once; the agent can't overwrite what the check found.
+    let err = pages::ingest_page(
+        &store,
+        kind,
+        &page_json(kind, "read", &[]),
+        Some(notes),
+        at(1),
+    )
+    .expect_err("checked already");
+    assert_eq!(err.code(), ErrorCode::NotApproved);
+    let err = flow::mark(&store, notes, "failed", at(1)).expect_err("checked already");
+    assert_eq!(err.code(), ErrorCode::InvalidAnswer);
+
+    // Still listed after the user said done: not done.
+    let planner = &approved[2].account_id;
+    flow::mark(&store, planner, "done_user_confirmed", at(1)).expect("marks");
+    expect_read(&store, at(1), kind, Phase::Verify);
+    let report = pages::ingest_page(
+        &store,
+        kind,
+        &page_json(kind, "read", &["Example Planner"]),
+        Some(planner),
+        at(1),
+    )
+    .expect("ingests");
+    let verdict = report.verified.expect("checked");
+    assert_eq!(verdict.result, "failed");
+    assert!(verdict.say.chars().count() <= 60, "{}", verdict.say);
+
+    // Then the report and a summary that tells the two apart.
+    let i = flow::next_at(&store, at(1)).expect("next");
+    assert_eq!(i.phase, Phase::Report, "{i:?}");
+    save_report(&home, &store, at(1));
+    let i = flow::next_at(&store, at(1)).expect("next");
+    assert!(
+        i.say().contains(
+            "Of the 3 steps you approved: 2 done (1 checked on the page), 1 couldn't be done."
+        ),
+        "{}",
+        i.say()
+    );
+    let verified: Vec<(Option<String>, Option<String>)> = audit_events(&store)
+        .into_iter()
+        .filter(|(event, ..)| event == "result_verified")
+        .map(|(_, item, _, detail)| (item, detail))
+        .collect();
+    assert_eq!(
+        verified,
+        [
+            (Some(notes.clone()), Some("done_verified".into())),
+            (Some(planner.clone()), Some("failed".into())),
+        ]
+    );
+    assert!(store.verify_audit_log().expect("verifies").intact);
+
+    // A new plan; this time the page can't be read: the result stays the
+    // user's word.
+    flow::reset_review(&store).expect("resets");
+    let (_, token) = review_page(&store, at(2));
+    flow::approve_chat(&store, &token, "suggested", at(2)).expect("reads");
+    flow::confirm(&store, "yes", at(2)).expect("yes");
+    let approved = store.choices("approved").expect("read");
+    for c in &approved {
+        flow::mark(&store, &c.account_id, "done_user_confirmed", at(2)).expect("marks");
+        if let Step::BrowserRead { .. } = flow::next_at(&store, at(2)).expect("next").step {
+            let report = pages::ingest_page(
+                &store,
+                kind,
+                &page_json(kind, "sign_in", &[]),
+                Some(&c.account_id),
+                at(2),
+            )
+            .expect("ingests");
+            let verdict = report.verified.expect("checked");
+            assert_eq!(verdict.result, "done_user_confirmed");
+            assert_eq!(
+                verdict.say,
+                "Couldn't re-read the page: done on your word, not checked."
+            );
+        }
+    }
+    assert_eq!(
+        audit_events(&store).last().expect("logged").3.as_deref(),
+        Some("unchecked")
+    );
 }

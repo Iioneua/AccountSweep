@@ -35,6 +35,12 @@ const CARD_BUDGET_BYTES: usize = 1200;
 /// One approved step's instruction plus its `mark` reply, D129.
 const ITEM_BUDGET_BYTES: usize = 1400;
 
+/// The four account-page reads and their replies, together (D129).
+const PAGES_BUDGET_BYTES: usize = 2560;
+
+/// A page read that checks a revoke, and its reply (D129).
+const VERIFY_BUDGET_BYTES: usize = 600;
+
 struct TempHome(PathBuf);
 
 impl TempHome {
@@ -876,4 +882,123 @@ fn report_formats_go_to_files_or_the_terminal_never_to_the_agent() {
     assert!(run(&["--home", &h, "purge", "--yes"]).status.success());
     assert!(!home.0.join("report.html").exists());
     assert!(!home.0.join("report.md").exists());
+}
+
+/// Run `argv` (an instruction's command, without the binary) as an aside.
+fn argv(v: &Value) -> Vec<String> {
+    serde_json::from_value::<Vec<String>>(v.clone()).expect("argv")[1..].to_vec()
+}
+
+#[test]
+fn account_pages_and_a_checked_revoke_stay_within_budget() {
+    let mut s = AgentSession::new("pages");
+    s.call(&["next"], None);
+    s.call(&["answer", "consent", "yes"], None);
+    let i = s.call(&["next"], None);
+    let options: Vec<&str> = i["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .map(|o| o["value"].as_str().expect("value"))
+        .collect();
+    assert_eq!(options, ["gmail", "connected_apps"]);
+    s.call(&["answer", "sources", "gmail,connected_apps"], None);
+    s.run_searches(sweep_file);
+
+    // The four pages, read in the user's browser. Google lists two apps
+    // and a device; Microsoft asks to sign in.
+    let mut page_bytes = 0;
+    for (kind, status, names) in [
+        (
+            "google_connections",
+            "read",
+            vec!["Example Notes", "Example Planner"],
+        ),
+        ("google_devices", "read", vec!["Windows"]),
+        ("microsoft_apps", "sign_in", vec![]),
+        ("microsoft_devices", "sign_in", vec![]),
+    ] {
+        let (i, bytes) = s.call_aside(&["next"], None);
+        assert_eq!(
+            (i["do"].as_str(), i["kind"].as_str()),
+            (Some("browser_read"), Some(kind)),
+            "{i}"
+        );
+        let items: Vec<Value> = names
+            .iter()
+            .map(|n| serde_json::json!({ "name": n }))
+            .collect();
+        let input = serde_json::json!({
+            "schema": "accountsweep.ingest.page_items.v1",
+            "kind": kind,
+            "status": status,
+            "items": items,
+        })
+        .to_string();
+        let args = argv(&i["ingest_with"]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (reply, reply_bytes) = s.call_aside(&args, Some(&input));
+        assert_eq!(reply["ok"], true, "{reply}");
+        page_bytes += bytes + reply_bytes;
+    }
+    assert!(
+        page_bytes <= PAGES_BUDGET_BYTES,
+        "pages: {page_bytes} bytes"
+    );
+
+    seed_catalog(&s.home);
+    s.call(&["next"], None);
+    s.call(&["breaches"], None);
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "review");
+    let mut reply = argv(&i["answer_with"]);
+    reply.push("suggested".into());
+    let args: Vec<&str> = reply.iter().map(String::as_str).collect();
+    assert_eq!(s.call(&args, None)["data"]["items"], 3);
+    s.call(&["answer", "approve_confirm", "yes"], None);
+
+    // 1) The shop's logout; 2) Example Notes' revoke, then the check;
+    // 3) Example Planner's revoke, skipped.
+    for (n, result) in ["done_user_confirmed", "done_user_confirmed", "skipped"]
+        .into_iter()
+        .enumerate()
+    {
+        let (card, _) = s.call_aside(&["next"], None);
+        assert_eq!(card["do"], "browser_act", "{card}");
+        let mut args = argv(&card["report_with"]);
+        args.push(result.into());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(s.call_aside(&args, None).0["ok"], true);
+        if n != 1 {
+            continue;
+        }
+        let (check, check_bytes) = s.call_aside(&["next"], None);
+        assert_eq!(
+            (check["do"].as_str(), check["phase"].as_str()),
+            (Some("browser_read"), Some("verify")),
+            "{check}"
+        );
+        let args = argv(&check["ingest_with"]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let input = r#"{"schema":"accountsweep.ingest.page_items.v1","kind":"google_connections","status":"read","items":[{"name":"Example Planner"}]}"#;
+        let (verdict, verdict_bytes) = s.call_aside(&args, Some(input));
+        assert_eq!(
+            verdict["data"]["verified"]["result"], "done_verified",
+            "{verdict}"
+        );
+        assert!(
+            check_bytes + verdict_bytes <= VERIFY_BUDGET_BYTES,
+            "check: {} bytes",
+            check_bytes + verdict_bytes
+        );
+    }
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "report");
+    s.call(&["report"], None);
+    let i = s.call(&["next"], None);
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.contains("Of the 3 steps you approved: 2 done (1 checked on the page), 1 skipped."),
+        "{say}"
+    );
 }

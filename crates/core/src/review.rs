@@ -543,6 +543,7 @@ mod tests {
             label: None,
             provider: None,
             signed_in_with: None,
+            on_page: None,
             confidence: 90,
             first_seen: Some("2015-01-01".into()),
             last_seen: Some(last.into()),
