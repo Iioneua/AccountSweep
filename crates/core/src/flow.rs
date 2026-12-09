@@ -16,7 +16,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::audit::{Event, NewEntry};
 use crate::error::{Error, Result};
-use crate::model::Account;
+use crate::model::{Account, AccountType};
 use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
 use crate::pages::{self, PageKind};
@@ -43,6 +43,9 @@ pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
 pub const BROWSER_SKIPPED_KEY: &str = "browser_skipped";
 /// Key of a guided step's question (answered with `accountsweep mark`).
 pub const ACT_KEY: &str = "act";
+/// Answer key: carry on with steps that stopped for the user (they signed
+/// in, typed a code), or leave them for later.
+pub const RESUME_KEY: &str = "resume";
 /// Answer key for the opt-in news check (yes/no). The sweep doesn't ask
 /// it (D119): the user answers it to run `accountsweep news`.
 pub const NEWS_KEY: &str = "news";
@@ -405,13 +408,13 @@ fn page_format(kind: PageKind) -> String {
     )
 }
 
-/// Read page `kind`: for discovery, or to check the revoke of `verify`.
-/// The first page's instruction spells out the format; the others, which
-/// follow it, refer to it (D129 budget).
-pub fn read_instruction(kind: PageKind, verify: Option<&Account>) -> Instruction {
+/// Read page `kind`: for discovery, or to check the revokes of `verify`
+/// (one read checks them all, D133). The first page's instruction spells
+/// out the format; the others, which follow it, refer to it (D129 budget).
+pub fn read_instruction(kind: PageKind, verify: &[&Account]) -> Instruction {
     let mut ingest_with = cmd(&["ingest", "--kind", kind.as_str()]);
     let (phase, say) = match verify {
-        None if kind == PageKind::ALL[0] => (
+        [] if kind == PageKind::ALL[0] => (
             Phase::Discover,
             format!(
                 "Open this page in the user's browser and read only the names of the {} listed; change nothing. Then {}",
@@ -419,7 +422,7 @@ pub fn read_instruction(kind: PageKind, verify: Option<&Account>) -> Instruction
                 page_format(kind)
             ),
         ),
-        None => (
+        [] => (
             Phase::Discover,
             format!(
                 "Next page: read only the names of the {} listed and pipe them to ingest_with as for the last page, with kind \"{}\" (same statuses; never sign in).",
@@ -427,17 +430,21 @@ pub fn read_instruction(kind: PageKind, verify: Option<&Account>) -> Instruction
                 kind.as_str()
             ),
         ),
-        Some(item) => {
-            ingest_with.extend(["--verify".to_string(), item.id.clone()]);
-            let name = item
-                .label
-                .as_deref()
-                .and_then(pages::clean_name)
-                .unwrap_or_default();
+        items => {
+            let names: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    ingest_with.extend(["--verify".to_string(), item.id.clone()]);
+                    let name = item.label.as_deref().and_then(pages::clean_name);
+                    format!("\"{}\"", name.unwrap_or_default())
+                })
+                .collect();
             (
                 Phase::Verify,
                 format!(
-                    "Is \"{name}\" gone? Re-read the names; pipe them to ingest_with as before."
+                    "{} {} gone? Re-read the names; pipe them to ingest_with as before.",
+                    if items.len() == 1 { "Is" } else { "Are" },
+                    recipes::joined_names(&names)
                 ),
             )
         }
@@ -512,7 +519,7 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
             .into_iter()
             .find(|k| !read.contains(k.as_str()))
         {
-            return Ok(read_instruction(kind, None));
+            return Ok(read_instruction(kind, &[]));
         }
     }
 
@@ -746,38 +753,247 @@ const ACT_CHOICES: [Choice; 3] = [
 /// Added to a card from a recipe nobody has followed on a real account yet.
 const DRAFT_NOTE: &str = " Draft steps: follow their intent and stop at surprises.";
 
-/// The first approved step without a result, in the order the user chose,
-/// or the page read that checks a revoke just marked done.
+/// The answers to the question after a step stopped for the user.
+const RESUME_CHOICES: [Choice; 2] = [
+    Choice {
+        value: "continue",
+        label: "I've done it, continue",
+    },
+    Choice {
+        value: "later",
+        label: "Leave it for later",
+    },
+];
+
+/// The next thing to do, in the order the user chose: the page read that
+/// checks revokes just marked done (several at once if they are on the
+/// same page), the question after a step stopped for the user to sign in
+/// or type a code, or the first step without a result (with the other
+/// steps done on the same page, in one card, D133).
 fn act_step(
     store: &Store,
     list: &ReviewList,
     choices: &[StoredChoice],
 ) -> Result<Option<Instruction>> {
     let browser = store.answer(BROWSER_SKIPPED_KEY)?.is_none();
+    let found = |c: &StoredChoice| list.items.iter().find(|a| a.id == c.account_id);
     for (i, c) in choices.iter().enumerate() {
         let Some(at) = c.approved_at.as_deref() else {
             continue;
         };
-        let item = list.items.iter().find(|a| a.id == c.account_id);
-        if store.result_of(&c.account_id, at)?.is_some() {
+        let item = found(c);
+        if let Some(step) = store.step_result(&c.account_id, at)? {
             if let Some(item) = item
                 && let Some(kind) = pages::verification_due(store, item, &c.action, at)?
             {
-                return Ok(Some(read_instruction(kind, Some(item))));
+                let mut items = vec![item];
+                for o in &choices[i + 1..] {
+                    if items.len() == recipes::MAX_GROUP {
+                        break;
+                    }
+                    if let (Some(o_at), Some(other)) = (o.approved_at.as_deref(), found(o))
+                        && pages::verification_due(store, other, &o.action, o_at)? == Some(kind)
+                    {
+                        items.push(other);
+                    }
+                }
+                return Ok(Some(read_instruction(kind, &items)));
+            }
+            if !step.later
+                && step
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| recipes::RESUMABLE.contains(&r))
+            {
+                return Ok(Some(resume_question(store, list, choices)?));
             }
             continue;
         }
-        if let (Some(item), Some(action)) = (item, UserAction::parse(&c.action)) {
-            return Ok(Some(act_instruction(
-                item,
-                action,
-                i + 1,
-                choices.len(),
-                browser,
-            )));
+        let (Some(item), Some(action)) = (item, UserAction::parse(&c.action)) else {
+            continue;
+        };
+        if browser {
+            let mut others = Vec::new();
+            for (j, o) in choices.iter().enumerate().skip(i + 1) {
+                let Some(o_at) = o.approved_at.as_deref() else {
+                    continue;
+                };
+                if o.action == c.action
+                    && let Some(other) = found(o)
+                    && store.step_result(&o.account_id, o_at)?.is_none()
+                {
+                    others.push((j + 1, other));
+                }
+            }
+            let accounts: Vec<&Account> = others.iter().map(|(_, a)| *a).collect();
+            if let Some(card) = recipes::group_card(item, &accounts, action) {
+                let positions: Vec<usize> =
+                    std::iter::once(i + 1)
+                        .chain(card.items.iter().skip(1).filter_map(|id| {
+                            others.iter().find(|(_, a)| a.id == *id).map(|(n, _)| *n)
+                        }))
+                        .collect();
+                return Ok(Some(group_instruction(
+                    item,
+                    action,
+                    card,
+                    &positions,
+                    choices.len(),
+                )));
+            }
         }
+        return Ok(Some(act_instruction(
+            item,
+            action,
+            i + 1,
+            choices.len(),
+            browser,
+        )));
     }
     Ok(None)
+}
+
+/// Approved steps `positions` of `total`, done on one page with one card
+/// (from [`recipes::group_card`]).
+pub fn group_instruction(
+    first: &Account,
+    action: UserAction,
+    card: Card,
+    positions: &[usize],
+    total: usize,
+) -> Instruction {
+    let k = card.items.len();
+    let what = match (action, first.kind) {
+        (UserAction::Revoke, AccountType::ThirdPartyApp) => format!(
+            "revoke the access of {k} apps to your {} account",
+            review::provider_name(first.provider.as_deref())
+        ),
+        (UserAction::Logout, AccountType::SignIn) => format!(
+            "sign {k} devices out of your {} account",
+            review::provider_name(first.provider.as_deref())
+        ),
+        _ => format!("{} {k} items on {}", action.as_str(), card.site),
+    };
+    let numbers: Vec<String> = positions.iter().map(ToString::to_string).collect();
+    let draft = recipes::get(card.recipe).is_some_and(|r| r.status == recipes::Status::Draft);
+    let say = format!(
+        "Steps {} of {total}, on one page: {what}.{}{}",
+        recipes::joined_names(&numbers),
+        if card.agent_clicks {
+            ""
+        } else {
+            " I'll open the page and guide you; you make the clicks."
+        },
+        if draft { DRAFT_NOTE } else { "" }
+    );
+    Instruction::new(Phase::Act, Step::BrowserAct { card, say })
+}
+
+/// The approved steps that stopped for the user (a sign-in, a code, the
+/// wrong account) and that they haven't left for later.
+fn stopped_steps<'a>(
+    store: &Store,
+    choices: &'a [StoredChoice],
+) -> Result<Vec<(&'a StoredChoice, String)>> {
+    let mut out = Vec::new();
+    for c in choices {
+        if let Some(at) = c.approved_at.as_deref()
+            && let Some(step) = store.step_result(&c.account_id, at)?
+            && !step.later
+            && let Some(reason) = step
+                .reason
+                .filter(|r| recipes::RESUMABLE.contains(&r.as_str()))
+        {
+            out.push((c, reason));
+        }
+    }
+    Ok(out)
+}
+
+/// What the user must do themselves after a stop for `reason`.
+fn need(reason: &str) -> &'static str {
+    match reason {
+        "sign_in" => "sign in",
+        "password" => "enter your password",
+        "two_factor" => "enter a two-step verification code",
+        "captcha" => "prove you're not a robot",
+        _ => "switch to your own account",
+    }
+}
+
+/// Ask the user to do what stopped the agent, then carry on (D133).
+fn resume_question(
+    store: &Store,
+    list: &ReviewList,
+    choices: &[StoredChoice],
+) -> Result<Instruction> {
+    let mut sites: Vec<String> = Vec::new();
+    let mut needs: Vec<String> = Vec::new();
+    for (c, reason) in stopped_steps(store, choices)? {
+        let site = list
+            .items
+            .iter()
+            .find(|a| a.id == c.account_id)
+            .map(|item| {
+                UserAction::parse(&c.action)
+                    .and_then(|action| recipes::card(item, action))
+                    .and_then(|card| recipes::get(card.recipe))
+                    .filter(|r| r.id != recipes::GENERIC)
+                    .map_or_else(|| item.site.clone(), |r| r.name.clone())
+            })
+            .unwrap_or_default();
+        if !site.is_empty() && !sites.contains(&site) {
+            sites.push(site);
+        }
+        let need = need(&reason).to_string();
+        if !needs.contains(&need) {
+            needs.push(need);
+        }
+    }
+    Ok(Instruction::new(
+        Phase::Act,
+        Step::AskUser {
+            key: RESUME_KEY,
+            say: format!(
+                "Paused on {}: the page needs you to {}. Do that yourself in your browser (I never type passwords or codes), then say continue; or leave it for later.",
+                recipes::joined_names(&sites),
+                recipes::joined_names(&needs).replace(" and ", " or ")
+            ),
+            input: InputKind::Choice,
+            options: RESUME_CHOICES.to_vec(),
+            answer_with: cmd(&["answer", RESUME_KEY]),
+        },
+    ))
+}
+
+/// Answer the question after a stop: `continue` gives the stopped steps
+/// back (they come as cards again), `later` leaves them as they are.
+pub fn resume(store: &Store, value: &str, now: OffsetDateTime) -> Result<()> {
+    if value != "continue" && value != "later" {
+        return Err(invalid(RESUME_KEY, "continue or later"));
+    }
+    let choices = match review_state(store, now)? {
+        ReviewState::Approved(choices) => choices,
+        _ => Vec::new(),
+    };
+    let stopped = stopped_steps(store, &choices)?;
+    if stopped.is_empty() {
+        return Err(Error::coded(
+            ErrorCode::InvalidAnswer,
+            "no step is waiting for you to sign in or type a code; run `accountsweep next --agent`",
+        ));
+    }
+    let steps: Vec<(&str, &str, &str)> = stopped
+        .iter()
+        .map(|(c, _)| {
+            (
+                c.account_id.as_str(),
+                c.approved_at.as_deref().unwrap_or_default(),
+                c.action.as_str(),
+            )
+        })
+        .collect();
+    store.resume_steps(&steps, value, &timestamp(now))
 }
 
 /// Approved step `n` of `total`: an action card for the agent's browser,
@@ -893,6 +1109,9 @@ pub struct Marked {
     pub action: String,
     /// The result stored.
     pub result: String,
+    /// Why the step stopped, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Why the stored result differs from the one given, if it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
@@ -901,8 +1120,15 @@ pub struct Marked {
 /// Record what happened to an approved step (`accountsweep mark`). Only
 /// items with a current approval can be marked; `done_verified` is the
 /// tool's to give (it compares the page before and after), so an agent's
-/// claim of it is stored as `done_user_confirmed`.
-pub fn mark(store: &Store, item: &str, result: &str, now: OffsetDateTime) -> Result<Marked> {
+/// claim of it is stored as `done_user_confirmed`. `reason` says why a
+/// step stopped (`handed_to_user` or `failed` only, D133).
+pub fn mark(
+    store: &Store,
+    item: &str,
+    result: &str,
+    reason: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<Marked> {
     if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
         return Err(Error::coded(
             ErrorCode::ConsentRequired,
@@ -918,6 +1144,24 @@ pub fn mark(store: &Store, item: &str, result: &str, now: OffsetDateTime) -> Res
                 recipes::RESULTS.join(", ")
             ),
         ));
+    }
+    let reason = reason.map(|r| r.trim().to_ascii_lowercase());
+    if let Some(r) = &reason {
+        if !recipes::REASONS.contains(&r.as_str()) {
+            return Err(Error::coded(
+                ErrorCode::InvalidAnswer,
+                format!(
+                    "unknown reason '{r}': use one of {}",
+                    recipes::REASONS.join(", ")
+                ),
+            ));
+        }
+        if result != "handed_to_user" && result != "failed" {
+            return Err(Error::coded(
+                ErrorCode::InvalidAnswer,
+                "a reason goes only with handed_to_user or failed",
+            ));
+        }
     }
     let approved = match review_state(store, now)? {
         ReviewState::Approved(choices) => choices,
@@ -953,11 +1197,19 @@ pub fn mark(store: &Store, item: &str, result: &str, now: OffsetDateTime) -> Res
     } else {
         (result.as_str(), None)
     };
-    store.record_result(item, &choice.action, approved_at, stored, &timestamp(now))?;
+    store.record_result(
+        item,
+        &choice.action,
+        approved_at,
+        stored,
+        reason.as_deref(),
+        &timestamp(now),
+    )?;
     Ok(Marked {
         item: item.to_string(),
         action: choice.action.clone(),
         result: stored.to_string(),
+        reason,
         note,
     })
 }
@@ -1278,6 +1530,7 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
             }
         }
         APPROVE_CONFIRM_KEY => return confirm(store, &value, OffsetDateTime::now_utc()),
+        RESUME_KEY => return resume(store, &value, OffsetDateTime::now_utc()),
         REVIEW_KEY => {
             return Err(Error::coded(
                 ErrorCode::InvalidAnswer,

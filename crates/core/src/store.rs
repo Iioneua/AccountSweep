@@ -174,8 +174,10 @@ BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 ";
 
 /// What happened to each approved step (`accountsweep mark`), bound to the
-/// approval it belongs to: a new approval starts with no results, and old
-/// results stay for the record.
+/// approval it belongs to: a new approval starts with no results. `reason`:
+/// why a step stopped (one of `recipes::REASONS`); `resume = 'later'`: the
+/// user chose not to pick a stopped step up again. (Migrations 8 and 9 never
+/// left the M3 branch, so they were changed in place, D133.)
 const MIGRATION_8: &str = "
 CREATE TABLE action_results (
     account_id  TEXT NOT NULL,
@@ -183,29 +185,36 @@ CREATE TABLE action_results (
     action      TEXT NOT NULL CHECK (action IN ('logout', 'revoke', 'delete')),
     result      TEXT NOT NULL CHECK (result IN
         ('done_verified', 'done_user_confirmed', 'handed_to_user', 'failed', 'skipped')),
+    reason      TEXT CHECK (reason IS NULL OR reason IN
+        ('sign_in', 'password', 'two_factor', 'captcha', 'payment', 'different_account',
+         'unexpected_warning', 'wrong_page', 'button_missing')),
+    resume      TEXT CHECK (resume IS NULL OR resume = 'later'),
     marked_at   TEXT NOT NULL,
-    PRIMARY KEY (account_id, approved_at)
+    PRIMARY KEY (account_id, approved_at),
+    CHECK (reason IS NULL OR result IN ('handed_to_user', 'failed'))
 ) STRICT;
 ";
 
-/// Account pages the agent read in the browser (`pages`): each read, and
-/// the items its page listed. A read that checks a revoke names the step
-/// (`verifies`, `verifies_approval`); there is at most one per approval.
+/// Account pages the agent read in the browser (`pages`): each read (for
+/// discovery, or to check revokes), the items its page listed, and the
+/// approved steps a read checked (at most one check per approval).
 const MIGRATION_9: &str = "
 CREATE TABLE page_reads (
-    id                INTEGER PRIMARY KEY,
-    kind              TEXT NOT NULL CHECK (kind IN
+    id       INTEGER PRIMARY KEY,
+    kind     TEXT NOT NULL CHECK (kind IN
         ('google_connections', 'google_devices', 'microsoft_apps', 'microsoft_devices')),
-    status            TEXT NOT NULL CHECK (status IN
+    status   TEXT NOT NULL CHECK (status IN
         ('read', 'sign_in', 'different_account', 'unavailable')),
-    verifies          TEXT,
-    verifies_approval TEXT,
-    read_at           TEXT NOT NULL,
-    CHECK ((verifies IS NULL) = (verifies_approval IS NULL))
+    purpose  TEXT NOT NULL CHECK (purpose IN ('discover', 'check')),
+    read_at  TEXT NOT NULL
 ) STRICT;
 
-CREATE UNIQUE INDEX page_reads_one_check ON page_reads(verifies, verifies_approval)
-    WHERE verifies IS NOT NULL;
+CREATE TABLE page_checks (
+    read_id     INTEGER NOT NULL REFERENCES page_reads(id) ON DELETE CASCADE,
+    account_id  TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, approved_at)
+) STRICT;
 
 CREATE TABLE page_items (
     read_id    INTEGER NOT NULL REFERENCES page_reads(id) ON DELETE CASCADE,
@@ -339,6 +348,19 @@ pub struct NewSighting {
     pub message_hash: String,
 }
 
+/// What was recorded for one approved step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepResult {
+    /// One of `recipes::RESULTS`.
+    pub result: String,
+    /// Why it stopped (one of `recipes::REASONS`), if it did.
+    pub reason: Option<String>,
+    /// The user chose to leave a stopped step for later.
+    pub later: bool,
+    /// When (RFC 3339).
+    pub marked_at: String,
+}
+
 /// One item a page listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewPageItem {
@@ -366,10 +388,9 @@ pub struct NewPageRead<'a> {
     pub status: &'a str,
     /// What it listed (empty unless read).
     pub items: Vec<NewPageItem>,
-    /// For a check after a revoke: the item and its approval time.
-    pub verifies: Option<(&'a str, &'a str)>,
-    /// For a check: the step's result now (logged; stored if it changed).
-    pub verdict: Option<&'a str>,
+    /// For a check after revokes: each step checked (item, approval time)
+    /// and its result now (logged; stored when the page was read).
+    pub checks: Vec<(&'a str, &'a str, &'a str)>,
     /// When (RFC 3339).
     pub read_at: &'a str,
 }
@@ -821,33 +842,95 @@ impl Store {
     }
 
     /// Record what happened to one approved step (replacing an earlier
-    /// result for the same approval), and log it in the same transaction.
+    /// result for the same approval), and log it in the same transaction
+    /// (detail `result` or `result:reason`).
     pub fn record_result(
         &self,
         account_id: &str,
         action: &str,
         approved_at: &str,
         result: &str,
+        reason: Option<&str>,
         now: &str,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO action_results (account_id, approved_at, action, result, marked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO action_results (account_id, approved_at, action, result, reason, marked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(account_id, approved_at) DO UPDATE SET
-                 action = excluded.action, result = excluded.result, marked_at = excluded.marked_at",
-            params![account_id, approved_at, action, result, now],
+                 action = excluded.action, result = excluded.result, reason = excluded.reason,
+                 resume = NULL, marked_at = excluded.marked_at",
+            params![account_id, approved_at, action, result, reason, now],
         )?;
+        let detail = match reason {
+            Some(r) => format!("{result}:{r}"),
+            None => result.to_string(),
+        };
         audit::append(
             &tx,
             now,
             &[NewEntry {
                 item: Some(account_id),
                 action: Some(action),
-                detail: Some(result),
+                detail: Some(&detail),
                 ..NewEntry::event(Event::ResultMarked)
             }],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What was recorded for one approved step, with why it stopped.
+    pub fn step_result(&self, account_id: &str, approved_at: &str) -> Result<Option<StepResult>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT result, reason, resume, marked_at FROM action_results
+                 WHERE account_id = ?1 AND approved_at = ?2",
+                params![account_id, approved_at],
+                |r| {
+                    Ok(StepResult {
+                        result: r.get(0)?,
+                        reason: r.get(1)?,
+                        later: r.get::<_, Option<String>>(2)?.is_some(),
+                        marked_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The user's answer to picking stopped steps up again: `continue`
+    /// forgets their results (each card comes back), `later` keeps them.
+    /// Logged per step, in one transaction.
+    pub fn resume_steps(
+        &self,
+        steps: &[(&str, &str, &str)],
+        answer: &str,
+        now: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut entries = Vec::with_capacity(steps.len());
+        for &(account_id, approved_at, action) in steps {
+            if answer == "continue" {
+                tx.execute(
+                    "DELETE FROM action_results WHERE account_id = ?1 AND approved_at = ?2",
+                    params![account_id, approved_at],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE action_results SET resume = 'later' WHERE account_id = ?1 AND approved_at = ?2",
+                    params![account_id, approved_at],
+                )?;
+            }
+            entries.push(NewEntry {
+                item: Some(account_id),
+                action: Some(action),
+                detail: Some(answer),
+                ..NewEntry::event(Event::StepResumed)
+            });
+        }
+        audit::append(&tx, now, &entries)?;
         tx.commit()?;
         Ok(())
     }
@@ -915,11 +998,14 @@ impl Store {
                 }
             }
         }
-        let (verifies, approval) = read.verifies.unzip();
+        let purpose = if read.checks.is_empty() {
+            "discover"
+        } else {
+            "check"
+        };
         tx.execute(
-            "INSERT INTO page_reads (kind, status, verifies, verifies_approval, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![read.kind, read.status, verifies, approval, read.read_at],
+            "INSERT INTO page_reads (kind, status, purpose, read_at) VALUES (?1, ?2, ?3, ?4)",
+            params![read.kind, read.status, purpose, read.read_at],
         )?;
         let read_id = tx.last_insert_rowid();
         for id in &ids {
@@ -941,7 +1027,11 @@ impl Store {
                 refresh_account(&tx, id, read.read_at, &apps)?;
             }
         }
-        if let (Some((item, approved_at)), Some(verdict)) = (read.verifies, read.verdict) {
+        for &(item, approved_at, verdict) in &read.checks {
+            tx.execute(
+                "INSERT INTO page_checks (read_id, account_id, approved_at) VALUES (?1, ?2, ?3)",
+                params![read_id, item, approved_at],
+            )?;
             let action: Option<String> = tx
                 .query_row(
                     "SELECT action FROM action_results WHERE account_id = ?1 AND approved_at = ?2",
@@ -951,7 +1041,7 @@ impl Store {
                 .optional()?;
             if read.status == "read" {
                 tx.execute(
-                    "UPDATE action_results SET result = ?3, marked_at = ?4
+                    "UPDATE action_results SET result = ?3, reason = NULL, marked_at = ?4
                      WHERE account_id = ?1 AND approved_at = ?2",
                     params![item, approved_at, verdict, read.read_at],
                 )?;
@@ -979,7 +1069,7 @@ impl Store {
     pub fn pages_read(&self) -> Result<BTreeSet<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT kind FROM page_reads WHERE verifies IS NULL")?;
+            .prepare("SELECT DISTINCT kind FROM page_reads WHERE purpose = 'discover'")?;
         let kinds = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
@@ -1008,7 +1098,7 @@ impl Store {
     /// `approved_at` on `account_id`.
     pub fn page_checked(&self, account_id: &str, approved_at: &str) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM page_reads WHERE verifies = ?1 AND verifies_approval = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM page_checks WHERE account_id = ?1 AND approved_at = ?2)",
             params![account_id, approved_at],
             |r| r.get(0),
         )?)

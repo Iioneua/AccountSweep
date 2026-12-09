@@ -35,6 +35,10 @@ const CARD_BUDGET_BYTES: usize = 1200;
 /// One approved step's instruction plus its `mark` reply, D129.
 const ITEM_BUDGET_BYTES: usize = 1400;
 
+/// A card for two steps on one page: a card's budget plus 300 bytes per
+/// extra item (D133). With its marks it stays within two items' budget.
+const GROUP_CARD_BUDGET_BYTES: usize = CARD_BUDGET_BYTES + 300;
+
 /// The four account-page reads and their replies, together (D129).
 const PAGES_BUDGET_BYTES: usize = 2560;
 
@@ -957,41 +961,58 @@ fn account_pages_and_a_checked_revoke_stay_within_budget() {
     assert_eq!(s.call(&args, None)["data"]["items"], 3);
     s.call(&["answer", "approve_confirm", "yes"], None);
 
-    // 1) The shop's logout; 2) Example Notes' revoke, then the check;
-    // 3) Example Planner's revoke, skipped.
-    for (n, result) in ["done_user_confirmed", "done_user_confirmed", "skipped"]
-        .into_iter()
-        .enumerate()
-    {
-        let (card, _) = s.call_aside(&["next"], None);
-        assert_eq!(card["do"], "browser_act", "{card}");
+    // 1) The shop's logout.
+    let (card, _) = s.call_aside(&["next"], None);
+    assert_eq!(card["do"], "browser_act", "{card}");
+    assert!(card.get("items").is_none(), "{card}");
+    let mut args = argv(&card["report_with"]);
+    args.push("done_user_confirmed".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(s.call_aside(&args, None).0["ok"], true);
+
+    // 2) and 3) The two revokes, on the same page: one card. Example
+    // Notes' is done, then checked; Example Planner's is skipped.
+    let (card, card_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(card["do"], "browser_act", "{card}");
+    let items: Vec<String> = card["items"]
+        .as_array()
+        .expect("a card for both")
+        .iter()
+        .map(|v| v.as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(items.len(), 2, "{card}");
+    let mut group_bytes = card_bytes;
+    for (item, result) in items.iter().zip(["done_user_confirmed", "skipped"]) {
         let mut args = argv(&card["report_with"]);
-        args.push(result.into());
+        args.extend([item.clone(), result.into()]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        assert_eq!(s.call_aside(&args, None).0["ok"], true);
-        if n != 1 {
-            continue;
-        }
-        let (check, check_bytes) = s.call_aside(&["next"], None);
-        assert_eq!(
-            (check["do"].as_str(), check["phase"].as_str()),
-            (Some("browser_read"), Some("verify")),
-            "{check}"
-        );
-        let args = argv(&check["ingest_with"]);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let input = r#"{"schema":"accountsweep.ingest.page_items.v1","kind":"google_connections","status":"read","items":[{"name":"Example Planner"}]}"#;
-        let (verdict, verdict_bytes) = s.call_aside(&args, Some(input));
-        assert_eq!(
-            verdict["data"]["verified"]["result"], "done_verified",
-            "{verdict}"
-        );
-        assert!(
-            check_bytes + verdict_bytes <= VERIFY_BUDGET_BYTES,
-            "check: {} bytes",
-            check_bytes + verdict_bytes
-        );
+        let (reply, bytes) = s.call_aside(&args, None);
+        assert_eq!(reply["ok"], true, "{reply}");
+        group_bytes += bytes;
     }
+    assert!(
+        card_bytes <= GROUP_CARD_BUDGET_BYTES && group_bytes <= 2 * ITEM_BUDGET_BYTES,
+        "group: card {card_bytes} bytes, with marks {group_bytes}"
+    );
+    let (check, check_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(
+        (check["do"].as_str(), check["phase"].as_str()),
+        (Some("browser_read"), Some("verify")),
+        "{check}"
+    );
+    let args = argv(&check["ingest_with"]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let input = r#"{"schema":"accountsweep.ingest.page_items.v1","kind":"google_connections","status":"read","items":[{"name":"Example Planner"}]}"#;
+    let (verdict, verdict_bytes) = s.call_aside(&args, Some(input));
+    assert_eq!(
+        verdict["data"]["verified"][0]["result"], "done_verified",
+        "{verdict}"
+    );
+    assert!(
+        check_bytes + verdict_bytes <= VERIFY_BUDGET_BYTES,
+        "check: {} bytes",
+        check_bytes + verdict_bytes
+    );
     let i = s.call(&["next"], None);
     assert_eq!(i["phase"], "report");
     s.call(&["report"], None);

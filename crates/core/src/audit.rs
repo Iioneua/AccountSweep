@@ -57,6 +57,9 @@ pub enum Event {
     /// The tool re-read the page after a revoke (item + action; detail:
     /// `done_verified`, `failed`, or `unchecked` when it couldn't read it).
     ResultVerified,
+    /// The user's answer to picking a stopped step up again (item + action;
+    /// detail: `continue` or `later`).
+    StepResumed,
 }
 
 impl Event {
@@ -76,6 +79,7 @@ impl Event {
             Event::ChoicesReset => "choices_reset",
             Event::ResultMarked => "result_marked",
             Event::ResultVerified => "result_verified",
+            Event::StepResumed => "step_resumed",
         }
     }
 }

@@ -185,6 +185,9 @@ pub struct Verdict {
     /// The item checked (not sent: the agent named it).
     #[serde(skip)]
     pub item: String,
+    /// Its name, when one read checked several steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The step's result now: `done_verified`, `failed`, or unchanged
     /// (`done_user_confirmed`) when the page couldn't be read.
     pub result: String,
@@ -210,9 +213,9 @@ pub struct PageReport {
     /// For a page that couldn't be read: what that means, for the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub say: Option<String>,
-    /// For a check after a revoke: its outcome.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified: Option<Verdict>,
+    /// For a check after revokes: one outcome per step checked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verified: Vec<Verdict>,
 }
 
 /// A step whose revoke the page can check: the approval it belongs to.
@@ -271,13 +274,14 @@ pub fn chosen(store: &Store) -> Result<bool> {
         .is_some_and(|s| s.split(',').any(|v| v.trim() == SOURCE)))
 }
 
-/// Ingest what the agent read on a page. `verify` names the item whose
-/// revoke this read checks (from the instruction's `ingest_with`).
+/// Ingest what the agent read on a page. `verify` names the items whose
+/// revokes this read checks (from the instruction's `ingest_with`); empty
+/// for a discovery read.
 pub fn ingest_page(
     store: &Store,
     kind: PageKind,
     input: &str,
-    verify: Option<&str>,
+    verify: &[String],
     now: OffsetDateTime,
 ) -> Result<PageReport> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -293,25 +297,25 @@ pub fn ingest_page(
             format!("input is larger than {MAX_INPUT_BYTES} bytes"),
         ));
     }
-    let due = match verify {
-        None => {
-            if !chosen(store)? {
-                return Err(Error::coded(
-                    ErrorCode::ConsentRequired,
-                    "the user didn't choose to have their account pages read; run `accountsweep next --agent`",
-                ));
-            }
-            None
-        }
-        Some(id) => Some(due(store, id, kind, now)?.ok_or_else(|| {
+    if verify.is_empty() && !chosen(store)? {
+        return Err(Error::coded(
+            ErrorCode::ConsentRequired,
+            "the user didn't choose to have their account pages read; run `accountsweep next --agent`",
+        ));
+    }
+    let mut checks: Vec<Due> = Vec::with_capacity(verify.len());
+    for id in verify {
+        let found = due(store, id, kind, now)?.filter(|_| !checks.iter().any(|d| d.item.id == *id));
+        checks.push(found.ok_or_else(|| {
             Error::coded(
                 ErrorCode::NotApproved,
                 format!(
-                    "there is no approved revoke of '{id}' to check on this page; run `accountsweep next --agent`"
+                    "there is no approved revoke of '{id}' to check on this page (or it is named twice); run `accountsweep next --agent`"
                 ),
             )
-        })?),
-    };
+        })?);
+    }
+    let checking = !checks.is_empty();
 
     let value: serde_json::Value = serde_json::from_str(input).map_err(|e| {
         Error::coded(
@@ -381,7 +385,7 @@ pub fn ingest_page(
         match existing {
             Some((id, _)) => items.push(NewPageItem::Known(id.clone())),
             // A check after a revoke only looks: it adds nothing new.
-            None if due.is_some() => {}
+            None if checking => {}
             None => items.push(NewPageItem::New {
                 // The key alerts use, so a later alert naming it merges.
                 id: account_id(&format!(
@@ -404,29 +408,38 @@ pub fn ingest_page(
     }
 
     let read_at = timestamp(now);
-    let verdict = due.as_ref().map(|d| {
-        let listed = page.status == PageStatus::Read
-            && items
-                .iter()
-                .any(|i| matches!(i, NewPageItem::Known(id) if *id == d.item.id));
-        match page.status {
-            PageStatus::Read if listed => Verdict {
+    let several = checks.len() > 1;
+    let verdicts: Vec<Verdict> = checks
+        .iter()
+        .map(|d| {
+            let listed = page.status == PageStatus::Read
+                && items
+                    .iter()
+                    .any(|i| matches!(i, NewPageItem::Known(id) if *id == d.item.id));
+            let (result, say) = match page.status {
+                PageStatus::Read if listed => (
+                    "failed",
+                    "Still on the page: access not removed, so marked not done.",
+                ),
+                PageStatus::Read => (
+                    "done_verified",
+                    "Gone from the page: access removed (checked).",
+                ),
+                _ => (
+                    "done_user_confirmed",
+                    "Couldn't re-read the page: done on your word, not checked.",
+                ),
+            };
+            Verdict {
                 item: d.item.id.clone(),
-                result: "failed".into(),
-                say: "Still on the page: access not removed, so marked not done.".into(),
-            },
-            PageStatus::Read => Verdict {
-                item: d.item.id.clone(),
-                result: "done_verified".into(),
-                say: "Gone from the page: access removed (checked).".into(),
-            },
-            _ => Verdict {
-                item: d.item.id.clone(),
-                result: "done_user_confirmed".into(),
-                say: "Couldn't re-read the page: done on your word, not checked.".into(),
-            },
-        }
-    });
+                name: several
+                    .then(|| d.item.label.as_deref().and_then(clean_name))
+                    .flatten(),
+                result: result.into(),
+                say: say.into(),
+            }
+        })
+        .collect();
     let read = NewPageRead {
         kind: kind.as_str(),
         status: page.status.as_str(),
@@ -435,15 +448,22 @@ pub fn ingest_page(
         } else {
             Vec::new()
         },
-        verifies: due
-            .as_ref()
-            .map(|d| (d.item.id.as_str(), d.approved_at.as_str())),
-        verdict: verdict.as_ref().map(|v| v.result.as_str()),
+        checks: checks
+            .iter()
+            .zip(&verdicts)
+            .map(|(d, v)| {
+                (
+                    d.item.id.as_str(),
+                    d.approved_at.as_str(),
+                    v.result.as_str(),
+                )
+            })
+            .collect(),
         read_at: &read_at,
     };
     let stored = store.record_page_read(&read)?;
     let say = match page.status {
-        _ if due.is_some() => None,
+        _ if checking => None,
         PageStatus::Read => None,
         PageStatus::SignIn => Some(format!(
             "{provider_name} {}: not read (the page asked to sign in).",
@@ -461,14 +481,14 @@ pub fn ingest_page(
     Ok(PageReport {
         kind,
         status: page.status,
-        listed: if due.is_some() {
+        listed: if checking {
             0
         } else {
             u32::try_from(names.len()).unwrap_or(u32::MAX)
         },
         new_items: stored.new_items,
         say,
-        verified: verdict,
+        verified: verdicts,
     })
 }
 

@@ -66,6 +66,34 @@ pub const STOPS: [&str; 8] = [
     "wrong_page",
 ];
 
+/// Why a step stopped, for `mark --reason` after `handed_to_user` or
+/// `failed`: a card's stops, or `button_missing` (the option the steps name
+/// wasn't on the page). A fixed list: no text from a page reaches the log.
+pub const REASONS: [&str; 9] = [
+    "sign_in",
+    "password",
+    "two_factor",
+    "captcha",
+    "payment",
+    "different_account",
+    "unexpected_warning",
+    "wrong_page",
+    "button_missing",
+];
+
+/// Stops the user can clear in their own browser (the agent never types
+/// passwords or codes): a step stopped this way can be picked up again.
+pub const RESUMABLE: [&str; 5] = [
+    "sign_in",
+    "password",
+    "two_factor",
+    "captcha",
+    "different_account",
+];
+
+/// Most approved steps one card serves (D133).
+pub const MAX_GROUP: usize = 5;
+
 /// What `mark` accepts after a card (`next.v1` `browser_act.results`).
 pub const RESULTS: [&str; 5] = [
     "done_verified",
@@ -445,8 +473,13 @@ pub fn get(id: &str) -> Option<&'static Recipe> {
 /// Serializes as the fields of `next.v1`'s `browser_act`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Card {
-    /// The item.
+    /// The item (the first one, for a card that serves several).
     pub item: String,
+    /// For a card that serves several approved steps on one page: every
+    /// item, in the order the user chose (`item` is the first). Each gets
+    /// its own `mark`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
     /// Its name, for the user.
     pub site: String,
     /// `logout`, `revoke` or `delete`.
@@ -549,6 +582,7 @@ pub fn card(item: &Account, action: UserAction) -> Option<Card> {
     steps.extend(a.fallback.clone());
     Some(Card {
         item: item.id.clone(),
+        items: Vec::new(),
         site: item.site.chars().take(100).collect(),
         action: action_name,
         url,
@@ -567,6 +601,80 @@ pub fn card(item: &Account, action: UserAction) -> Option<Card> {
             .collect(),
         recipe: &recipe.id,
     })
+}
+
+/// `"A"`, `"A" and "B"`, `"A", "B" and "C"`.
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// One card for several approved steps on the same page (D133): `first`,
+/// then those of `others` (in order) whose card comes from the same recipe,
+/// for the same domains, and names its app or device, up to
+/// [`MAX_GROUP`]. Only recipes whose steps name the item (`{name}`) group,
+/// and never the generic one. The names go in a first step; the recipe's
+/// steps then say "it". `None` unless at least two steps fit.
+pub fn group_card(first: &Account, others: &[&Account], action: UserAction) -> Option<Card> {
+    let base = card(first, action)?;
+    let recipe = get(base.recipe)?;
+    let a = recipe.actions.get(action.as_str())?;
+    if recipe.id == GENERIC || !a.steps.iter().any(|s| s.contains(NAME)) {
+        return None;
+    }
+    let mut ids = vec![first.id.clone()];
+    let mut names = vec![first.label.as_deref().and_then(quoted_name)?];
+    for other in others {
+        if ids.len() == MAX_GROUP {
+            break;
+        }
+        let (Some(c), Some(name)) = (
+            card(other, action),
+            other.label.as_deref().and_then(quoted_name),
+        ) else {
+            continue;
+        };
+        if c.recipe != base.recipe || c.stay_on != base.stay_on || ids.contains(&other.id) {
+            continue;
+        }
+        // The list of names is one step: it stays within a step's 300
+        // characters, so long names make smaller groups.
+        names.push(name);
+        if group_step(&names).chars().count() > MAX_TEXT_CHARS {
+            names.pop();
+            break;
+        }
+        ids.push(other.id.clone());
+    }
+    if ids.len() < 2 {
+        return None;
+    }
+    let mut steps = vec![group_step(&names)];
+    steps.extend(a.steps.iter().map(|s| s.replace(NAME, "it")));
+    steps.extend(a.fallback.clone());
+    Some(Card {
+        items: ids,
+        site: recipe.name.chars().take(100).collect(),
+        steps,
+        report_with: vec!["accountsweep".into(), "mark".into()],
+        ..base
+    })
+}
+
+/// The first step of a group card: the names it covers.
+fn group_step(names: &[String]) -> String {
+    format!(
+        "Do the steps below for each of these, one at a time: {}.",
+        join_names(names)
+    )
+}
+
+/// [`join_names`] for the agent-facing texts of other modules.
+pub fn joined_names(names: &[String]) -> String {
+    join_names(names)
 }
 
 #[cfg(test)]

@@ -75,6 +75,10 @@ enum Command {
         item: String,
         /// What happened.
         result: String,
+        /// Why the step stopped (with handed_to_user or failed), e.g.
+        /// `sign_in`, `two_factor`, `button_missing`.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Read data the agent collected (JSON on stdin).
     Ingest {
@@ -83,9 +87,9 @@ enum Command {
         /// `microsoft_devices`).
         #[arg(long)]
         kind: String,
-        /// For a page read that checks a revoke: the item (from the step).
+        /// For a page read that checks revokes: each item (from the step).
         #[arg(long)]
-        verify: Option<String>,
+        verify: Vec<String>,
     },
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
@@ -431,9 +435,19 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 },
             )
         }
-        Command::Mark { item, result } => {
+        Command::Mark {
+            item,
+            result,
+            reason,
+        } => {
             let store = open_store(cli)?;
-            let marked = flow::mark(&store, item, result, time::OffsetDateTime::now_utc())?;
+            let marked = flow::mark(
+                &store,
+                item,
+                result,
+                reason.as_deref(),
+                time::OffsetDateTime::now_utc(),
+            )?;
             #[derive(Serialize)]
             struct MarkedOut<'a> {
                 #[serde(flatten)]
@@ -441,8 +455,14 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 next: &'a str,
             }
             let mut human = format!(
-                "Recorded: {} → {}. Run `accountsweep next` to continue.",
-                marked.item, marked.result
+                "Recorded: {} → {}{}. Run `accountsweep next` to continue.",
+                marked.item,
+                marked.result,
+                marked
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
             );
             if let Some(note) = marked.note {
                 human.push_str(&format!("\nNote: {note}"));
@@ -458,7 +478,7 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
         Command::Ingest { kind, verify } => {
             let page = match Kind::parse(kind)? {
                 Kind::Page(page) => page,
-                Kind::GmailHeaders if verify.is_some() => {
+                Kind::GmailHeaders if !verify.is_empty() => {
                     return Err(Error::coded(
                         ErrorCode::InvalidAnswer,
                         "--verify goes only with an account page kind",
@@ -489,7 +509,7 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 &store,
                 page,
                 &input,
-                verify.as_deref(),
+                verify,
                 time::OffsetDateTime::now_utc(),
             )?;
             let mut human = format!(
@@ -502,7 +522,7 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             for say in report
                 .say
                 .iter()
-                .chain(report.verified.as_ref().map(|v| &v.say))
+                .chain(report.verified.iter().map(|v| &v.say))
             {
                 human.push_str(&format!(
                     "
@@ -1306,7 +1326,7 @@ fn human_instruction(i: &Instruction) -> String {
                 .map(|(i, s)| format!("  {}. {s}", i + 1))
                 .collect();
             format!(
-                "{say}\n\nYour AI agent opens {} in your browser{}:\n{}\nIt worked if: {}\nThen: {} <{}>",
+                "{say}\n\nYour AI agent opens {} in your browser{}:\n{}\nIt worked if: {}\nThen: {} {}<{}>",
                 card.url,
                 if card.agent_clicks {
                     " and does this"
@@ -1316,6 +1336,7 @@ fn human_instruction(i: &Instruction) -> String {
                 steps.join("\n"),
                 card.success,
                 card.report_with.join(" "),
+                if card.items.is_empty() { "" } else { "<item> " },
                 card.results.join("|")
             )
         }

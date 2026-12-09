@@ -454,7 +454,8 @@ pub fn parse_reply(reply: &str, list: &ReviewList) -> Result<Reply> {
     Ok(Reply::Select(acts))
 }
 
-fn provider_name(provider: Option<&str>) -> &str {
+/// "Google", "Microsoft".
+pub(crate) fn provider_name(provider: Option<&str>) -> &str {
     match provider {
         Some("microsoft") => "Microsoft",
         Some("google") => "Google",
