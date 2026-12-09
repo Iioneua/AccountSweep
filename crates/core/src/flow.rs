@@ -32,9 +32,11 @@ pub const SOURCES_KEY: &str = "sources";
 pub const GMAIL_SKIPPED_KEY: &str = "gmail_skipped";
 /// Answer key recorded when the user skips the breach check.
 pub const BREACHES_SKIPPED_KEY: &str = "breaches_skipped";
-/// Answer key for the opt-in news check (yes/no).
+/// Answer key for the opt-in news check (yes/no). The sweep doesn't ask
+/// it (D119): the user answers it to run `accountsweep news`.
 pub const NEWS_KEY: &str = "news";
-/// Answer key recorded when the news check is skipped after a failure.
+/// Answer key that older versions recorded when the user skipped the news
+/// check. Still read, never written.
 pub const NEWS_SKIPPED_KEY: &str = "news_skipped";
 /// Question key of the review list (answered with `accountsweep approve`).
 pub const REVIEW_KEY: &str = "review";
@@ -404,10 +406,9 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
         ));
     }
 
-    if let Some(step) = news_step(store, now)? {
-        return Ok(step);
-    }
-
+    // The news check isn't part of the sweep (D119): GDELT refuses most
+    // requests, so it would stall every sweep. `accountsweep news` runs it
+    // when the user asks.
     review_step(store, now)
 }
 
@@ -714,8 +715,9 @@ fn findings_text(store: &Store, s: &Summary) -> Result<String> {
     Ok(format!("{} {breaches}{news}", found_text(s)))
 }
 
-/// " Recent news names 1 of the 9 sites searched." when the user opted in;
-/// empty otherwise. Sites that couldn't be searched are said to be.
+/// " Recent news names 1 of the 9 sites searched." once the user ran the
+/// news check; empty otherwise. Sites that couldn't be searched are said to
+/// be.
 fn news_text(store: &Store) -> Result<String> {
     if store.answer(NEWS_KEY)?.as_deref() != Some("yes") {
         return Ok(String::new());
@@ -724,6 +726,9 @@ fn news_text(store: &Store) -> Result<String> {
         return Ok(" The news check was skipped.".into());
     }
     let c = news::counts(store)?;
+    if c.searched + c.not_checked == 0 {
+        return Ok(String::new());
+    }
     let mut text = match c.with_news {
         0 => format!(
             " No recent security news (last 3 months) names any of the {} sites searched.",
@@ -738,64 +743,6 @@ fn news_text(store: &Store) -> Result<String> {
         text.push_str(&format!(" {} couldn't be searched.", c.not_checked));
     }
     Ok(text)
-}
-
-/// The opt-in news check: the question (once there are sites to search),
-/// then a run of `accountsweep news` while sites are left. `None` when
-/// there's nothing to do.
-fn news_step(store: &Store, now: OffsetDateTime) -> Result<Option<Instruction>> {
-    if store.answer(NEWS_SKIPPED_KEY)?.is_some() {
-        return Ok(None);
-    }
-    match store.answer(NEWS_KEY)?.as_deref() {
-        None => {
-            let n = news::sites(store)?.len();
-            if n == 0 {
-                return Ok(None);
-            }
-            let sites = if n == 1 { "site" } else { "sites" };
-            Ok(Some(Instruction::new(
-                Phase::Enrich,
-                Step::AskUser {
-                    key: NEWS_KEY,
-                    say: format!(
-                        "I can also look for recent news (the last 3 months) about security incidents at the {n} {sites} I found, which can catch breaches not yet in Have I Been Pwned's list. This sends the names of those {sites} (nothing else about you) from this computer to GDELT, a public news index. It takes about {}. Should I?",
-                        duration_text(n)
-                    ),
-                    input: InputKind::YesNo,
-                    options: Vec::new(),
-                    answer_with: cmd(&["answer", NEWS_KEY]),
-                },
-            )))
-        }
-        Some("yes") => {
-            let left = news::pending_sites(store, now)?.len();
-            if left == 0 {
-                return Ok(None);
-            }
-            Ok(Some(Instruction::new(
-                Phase::Enrich,
-                Step::Run {
-                    command: cmd(&["news", "--agent"]),
-                    say: format!(
-                        "Searching recent news about the sites found ({left} left, about {}). Only their names are sent, to GDELT.",
-                        duration_text(left)
-                    ),
-                },
-            )))
-        }
-        Some(_) => Ok(None),
-    }
-}
-
-/// "45 seconds", "2 minutes": about 5 seconds per site.
-fn duration_text(sites: usize) -> String {
-    let seconds = sites * 5;
-    if seconds < 90 {
-        format!("{seconds} seconds")
-    } else {
-        format!("{} minutes", seconds.div_ceil(60))
-    }
 }
 
 /// What `accountsweep approve --chat` did.
@@ -1030,10 +977,9 @@ pub fn skip(store: &Store, source: &str) -> Result<()> {
     match source {
         "gmail" => store.set_answer(GMAIL_SKIPPED_KEY, "yes"),
         "breaches" => store.set_answer(BREACHES_SKIPPED_KEY, "yes"),
-        "news" => store.set_answer(NEWS_SKIPPED_KEY, "yes"),
         other => Err(Error::coded(
             ErrorCode::InvalidAnswer,
-            format!("unknown step '{other}'. Supported: gmail, breaches, news"),
+            format!("unknown step '{other}'. Supported: gmail, breaches"),
         )),
     }
 }
