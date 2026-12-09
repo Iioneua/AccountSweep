@@ -1,0 +1,21 @@
+# Devices signed in to the user's Google Account. Serves sign-in items from
+# Google's alerts, and "log out" chosen for the Google account itself.
+
+name = "Google Account: your devices"
+site = "google.com"
+serves = ["devices", "site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://myaccount.google.com/device-activity"
+steps = [
+    "Find {name} in the list of devices where the Google Account is signed in, and open it.",
+    "Choose \"Sign out\" and confirm.",
+]
+steps_any = [
+    "Show the user the devices where their Google Account is signed in; don't sign anything out yet.",
+    "Sign out only the devices the user names: open each and choose \"Sign out\". Never sign out the device you are working on.",
+]
+success = "The device is no longer listed as signed in."
+fallback = "If a device the user doesn't recognise was signed in, advise them to change their Google password on the Security page."

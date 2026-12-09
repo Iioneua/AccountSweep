@@ -150,7 +150,7 @@
       "properties": {
         "schema": true, "phase": true, "say": true,
         "do": { "const": "browser_act" },
-        "item": { "type": "string", "pattern": "^itm_[0-9a-f]{4,32}$" },
+        "item": { "type": "string", "pattern": "^acc_[0-9a-f]{4,32}$" },
         "site": { "type": "string", "minLength": 1, "maxLength": 100 },
         "action": { "enum": ["logout", "revoke", "delete"] },
         "url": { "$ref": "#/$defs/https_url" },

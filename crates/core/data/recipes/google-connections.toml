@@ -1,0 +1,22 @@
+# Apps and services connected to the user's Google Account.
+# Serves connected-app items found through Google's security alerts.
+# Format and rules: see crates/core/src/recipes.rs (CONTRIBUTING.md).
+
+name = "Google Account: third-party connections"
+site = "google.com"
+serves = ["connected_apps"]
+status = "draft"
+agent_clicks = true
+
+[actions.revoke]
+url = "https://myaccount.google.com/connections"
+steps = [
+    "Find {name} in the list of apps and services connected to the Google Account, and open it.",
+    "Choose the option that removes its access (\"Delete all connections\" or \"Stop using Sign in with Google\"), then confirm.",
+]
+steps_any = [
+    "Show the user the list of apps and services connected to their Google Account; don't remove anything yet.",
+    "Remove only the ones the user names: open each and choose the option that removes its access, then confirm.",
+]
+success = "The app is no longer listed among the Google Account's connections."
+fallback = "If the app isn't listed, its access was already removed: say so and report it as done."

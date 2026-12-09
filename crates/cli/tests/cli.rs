@@ -597,6 +597,67 @@ fn the_audit_log_lists_decisions_and_verifies_its_chain() {
 }
 
 #[test]
+fn recipes_are_listed_shown_and_checked() {
+    let mut s = AgentSession::new("recipes");
+    let list = s.call(&["recipes", "list"], None);
+    let ids: Vec<&str> = list["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids.len(), 9);
+    assert!(
+        ids.contains(&"dropbox") && ids.contains(&"generic"),
+        "{ids:?}"
+    );
+    // None has been followed on a real account yet.
+    assert!(
+        list["data"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .all(|r| r["status"] == "draft")
+    );
+
+    let dropbox = s.call(&["recipes", "show", "dropbox"], None);
+    assert_eq!(dropbox["data"]["site"], "dropbox.com");
+    assert_eq!(dropbox["data"]["actions"], serde_json::json!(["logout"]));
+    assert_eq!(
+        s.refused(&["recipes", "show", "nope"])["error"]["code"],
+        "NOT_FOUND"
+    );
+
+    // A contributor's file: checked with the same rules.
+    let good = s.home.0.join("example.toml");
+    std::fs::create_dir_all(&s.home.0).expect("dir");
+    std::fs::write(
+        &good,
+        "name = \"Example\"\nsite = \"example.com\"\nserves = [\"site\"]\nstatus = \"draft\"\nagent_clicks = true\n\n[actions.logout]\nurl = \"https://example.com/security\"\nsteps = [\"Sign out of every other session.\"]\nsuccess = \"Only this browser is listed.\"\n",
+    )
+    .expect("writes");
+    let ok = s.call(&["recipes", "validate", good.to_str().expect("path")], None);
+    assert_eq!(ok["data"]["id"], "example");
+    let bad = s.home.0.join("bad.toml");
+    std::fs::write(
+        &bad,
+        std::fs::read_to_string(&good)
+            .expect("reads")
+            .replace("https://example.com/security", "https://evil.test/security"),
+    )
+    .expect("writes");
+    let refused = s.refused(&["recipes", "validate", bad.to_str().expect("path")]);
+    assert_eq!(refused["error"]["code"], "SCHEMA_VIOLATION");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("stay on example.com"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn version_flag_prints_crate_version() {
     let out = run(&["--version"]);
     assert!(out.status.success());

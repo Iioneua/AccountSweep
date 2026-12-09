@@ -2,7 +2,7 @@
   "schema": "accountsweep.next.v1",
   "phase": "act",
   "do": "browser_act",
-  "item": "itm_7c21",
+  "item": "acc_7c21",
   "site": "Example Notes",
   "action": "revoke",
   "url": "https://notes.example/account/security",
@@ -29,6 +29,6 @@
   "report_with": [
     "accountsweep",
     "mark",
-    "itm_7c21"
+    "acc_7c21"
   ]
 }

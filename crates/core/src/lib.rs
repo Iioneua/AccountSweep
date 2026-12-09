@@ -14,6 +14,7 @@ pub mod model;
 pub mod net;
 pub mod news;
 pub mod output;
+pub mod recipes;
 pub mod recommend;
 pub mod report;
 pub mod review;

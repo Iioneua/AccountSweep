@@ -1,0 +1,14 @@
+name = "Adobe"
+site = "adobe.com"
+serves = ["site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://account.adobe.com/security"
+steps = [
+    "Find the section that lists where the Adobe account is signed in (devices or sessions).",
+    "Sign out of every session except this browser, then confirm.",
+]
+success = "Only this browser is listed as signed in."
+fallback = "No sign-out option? Advise the user to change their Adobe password on the same page."

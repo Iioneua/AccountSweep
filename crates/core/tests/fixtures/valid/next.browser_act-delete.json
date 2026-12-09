@@ -2,7 +2,7 @@
   "schema": "accountsweep.next.v1",
   "phase": "act",
   "do": "browser_act",
-  "item": "itm_09ab",
+  "item": "acc_09ab",
   "site": "Example Shop",
   "action": "delete",
   "url": "https://shop.example/account/delete",
@@ -27,6 +27,6 @@
   "report_with": [
     "accountsweep",
     "mark",
-    "itm_09ab"
+    "acc_09ab"
   ]
 }

@@ -1,0 +1,18 @@
+# Signing out of the user's Microsoft account. Microsoft signs out every
+# session at once, so a named device and the account itself use the same
+# steps.
+
+name = "Microsoft account: sign out everywhere"
+site = "microsoft.com"
+serves = ["devices", "site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://account.microsoft.com/security"
+steps = [
+    "Open the advanced security options (\"Manage how I sign in\").",
+    "Find \"Sign out everywhere\" (\"Sign me out\"), choose it and confirm. This also signs out the browser you are working in.",
+]
+success = "Microsoft confirms that the account will be signed out everywhere."
+fallback = "If there is no such option, advise the user to change their Microsoft account password on the Security page."

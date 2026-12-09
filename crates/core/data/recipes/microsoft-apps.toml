@@ -1,0 +1,20 @@
+# Apps and services that can access the user's Microsoft account.
+
+name = "Microsoft account: apps and services"
+site = "microsoft.com"
+serves = ["connected_apps"]
+status = "draft"
+agent_clicks = true
+
+[actions.revoke]
+url = "https://account.microsoft.com/privacy/app-access"
+steps = [
+    "Find {name} in the list of apps and services that can access the Microsoft account.",
+    "Choose \"Edit\" or \"Remove these permissions\" for it, then confirm.",
+]
+steps_any = [
+    "Show the user the list of apps and services that can access their Microsoft account; don't remove anything yet.",
+    "Remove only the ones the user names: choose \"Remove these permissions\" for each, then confirm.",
+]
+success = "The app is no longer listed among those that can access the Microsoft account."
+fallback = "If the app isn't listed, its access was already removed: say so and report it as done."

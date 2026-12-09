@@ -1,0 +1,14 @@
+name = "Dropbox"
+site = "dropbox.com"
+serves = ["site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://www.dropbox.com/account/security"
+steps = [
+    "Under \"Web browsers\", sign out of every session except the current one (it is marked as current).",
+    "Leave the linked devices and apps alone unless the user names one to remove.",
+]
+success = "Only the current browser session is listed under \"Web browsers\"."
+fallback = "No sign-out option? Advise the user to change their Dropbox password on the same page."

@@ -1,0 +1,14 @@
+name = "Canva"
+site = "canva.com"
+serves = ["site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://www.canva.com/settings/login-and-security"
+steps = [
+    "Find \"Sign out of all devices\" (\"Log out of all sessions\").",
+    "Choose it and confirm. Canva may sign out this browser too.",
+]
+success = "Canva confirms that the other sessions were signed out."
+fallback = "No sign-out option? Advise the user to change their Canva password on the same page."

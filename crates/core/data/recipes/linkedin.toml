@@ -1,0 +1,14 @@
+name = "LinkedIn"
+site = "linkedin.com"
+serves = ["site"]
+status = "draft"
+agent_clicks = true
+
+[actions.logout]
+url = "https://www.linkedin.com/mypreferences/d/sessions"
+steps = [
+    "Find the list of places where the LinkedIn account is signed in.",
+    "Choose \"Sign out of all sessions\" (the current one stays signed in), then confirm.",
+]
+success = "Only the current session is listed."
+fallback = "No sign-out option? Advise the user to change their LinkedIn password under \"Sign in & security\"."

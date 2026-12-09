@@ -16,6 +16,7 @@ use accountsweep_core::model::{Account, Breach};
 use accountsweep_core::net::Https;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
+use accountsweep_core::recipes;
 use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::report;
 use accountsweep_core::store::{self, Store};
@@ -157,6 +158,28 @@ enum Command {
         #[command(subcommand)]
         action: SchemasCmd,
     },
+    /// The site recipes: where each site's security page is and what to do
+    /// there.
+    Recipes {
+        #[command(subcommand)]
+        action: RecipesCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecipesCmd {
+    /// List the recipes built into this version.
+    List,
+    /// Show one recipe in full.
+    Show {
+        /// Recipe id, e.g. `dropbox`.
+        id: String,
+    },
+    /// Check a recipe file you wrote (its file name is its id).
+    Validate {
+        /// Path to the `.toml` file.
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -200,6 +223,15 @@ impl Command {
             Command::Schemas {
                 action: SchemasCmd::Show { .. },
             } => "schemas show",
+            Command::Recipes {
+                action: RecipesCmd::List,
+            } => "recipes list",
+            Command::Recipes {
+                action: RecipesCmd::Show { .. },
+            } => "recipes show",
+            Command::Recipes {
+                action: RecipesCmd::Validate { .. },
+            } => "recipes validate",
         }
     }
 }
@@ -708,7 +740,163 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 .map_err(|e| Error::coded(ErrorCode::Internal, e.to_string()))?;
             Output::same(schema.json, &doc)
         }
+        Command::Recipes {
+            action: RecipesCmd::List,
+        } => {
+            let all = recipes::recipes();
+            let summaries: Vec<RecipeSummary<'_>> = all.iter().map(RecipeSummary::of).collect();
+            let human = all
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{:<20} {:<42} {:<9} {}",
+                        r.id,
+                        r.name,
+                        status_label(r.status),
+                        r.actions.keys().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Output::same(human, &summaries)
+        }
+        Command::Recipes {
+            action: RecipesCmd::Show { id },
+        } => {
+            let r = recipes::get(id).ok_or_else(|| {
+                let known: Vec<&str> = recipes::recipes().iter().map(|r| r.id.as_str()).collect();
+                Error::coded(
+                    ErrorCode::NotFound,
+                    format!("no recipe '{id}'. Known: {}", known.join(", ")),
+                )
+            })?;
+            Ok(Output {
+                human: human_recipe(r),
+                json: to_value(r)?,
+                agent: to_value(&RecipeSummary::of(r))?,
+            })
+        }
+        Command::Recipes {
+            action: RecipesCmd::Validate { file },
+        } => {
+            let id = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let bytes = std::fs::read(file).map_err(|e| {
+                Error::coded(
+                    ErrorCode::NotFound,
+                    format!("can't read {}: {e}", file.display()),
+                )
+            })?;
+            if bytes.len() > recipes::MAX_RECIPE_BYTES {
+                return Err(Error::coded(
+                    ErrorCode::InputTooLarge,
+                    format!(
+                        "a recipe file is at most {} KB",
+                        recipes::MAX_RECIPE_BYTES / 1024
+                    ),
+                ));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Error::coded(ErrorCode::SchemaViolation, "not UTF-8 text"))?;
+            let r = recipes::parse(&id, &text)
+                .map_err(|e| Error::coded(ErrorCode::SchemaViolation, e))?;
+            Output::same(
+                format!(
+                    "{}.toml is a valid recipe: {} ({}), actions: {}.",
+                    r.id,
+                    r.name,
+                    status_label(r.status),
+                    r.actions.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+                &RecipeSummary::of(&r),
+            )
+        }
     }
+}
+
+/// A recipe in a few fields.
+#[derive(Serialize)]
+struct RecipeSummary<'a> {
+    id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a str>,
+    status: recipes::Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_verified: Option<&'a str>,
+    actions: Vec<&'a str>,
+}
+
+impl<'a> RecipeSummary<'a> {
+    fn of(r: &'a recipes::Recipe) -> Self {
+        RecipeSummary {
+            id: &r.id,
+            name: &r.name,
+            site: r.site.as_deref(),
+            status: r.status,
+            last_verified: r.last_verified.as_deref(),
+            actions: r.actions.keys().map(String::as_str).collect(),
+        }
+    }
+}
+
+fn status_label(status: recipes::Status) -> &'static str {
+    match status {
+        recipes::Status::Draft => "draft",
+        recipes::Status::Verified => "verified",
+    }
+}
+
+fn human_recipe(r: &recipes::Recipe) -> String {
+    let mut s = format!("{} ({})\n", r.name, r.id);
+    s.push_str(&match (&r.status, &r.last_verified) {
+        (recipes::Status::Verified, Some(d)) => format!("  verified on a real account on {d}\n"),
+        _ => "  draft: not yet followed on a real account\n".to_string(),
+    });
+    if let Some(site) = &r.site {
+        s.push_str(&format!("  site        {site}\n"));
+    }
+    let serves: Vec<&str> = r
+        .serves
+        .iter()
+        .map(|v| match v {
+            recipes::Serves::Site => "the site's own account",
+            recipes::Serves::ConnectedApps => "connected apps",
+            recipes::Serves::Devices => "signed-in devices",
+        })
+        .collect();
+    s.push_str(&format!("  for         {}\n", serves.join(", ")));
+    s.push_str(&format!(
+        "  clicks      {}\n",
+        if r.agent_clicks {
+            "the agent (never the final delete)"
+        } else {
+            "you, guided by the agent"
+        }
+    ));
+    for (name, a) in &r.actions {
+        s.push_str(&format!(
+            "\n{name}: {}\n",
+            a.url.as_deref().unwrap_or("(the item's site)")
+        ));
+        for (i, step) in a.steps.iter().enumerate() {
+            s.push_str(&format!("  {}. {step}\n", i + 1));
+        }
+        if !a.steps_any.is_empty() {
+            s.push_str("  when the alert named no app or device:\n");
+            for (i, step) in a.steps_any.iter().enumerate() {
+                s.push_str(&format!("  {}. {step}\n", i + 1));
+            }
+        }
+        s.push_str(&format!("  success: {}\n", a.success));
+        if let Some(f) = &a.fallback {
+            s.push_str(&format!("  otherwise: {f}\n"));
+        }
+    }
+    s
 }
 
 /// All items, each with its recommendation.
