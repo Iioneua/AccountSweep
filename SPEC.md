@@ -1,6 +1,6 @@
 # AccountSweep — Specification v0.1 (rev 5: code-first, Basic/Advanced, security sweet spot)
 
-**Status:** approved direction; M0–M2 built (M2 in review, 2026-12-08). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
+**Status:** approved direction; M0–M2 built, M3 built but not yet tried on real sites (2026-12-29). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
 **Date:** 2026-11-21
 **Sources:** the original project brief (kept privately), `README.md`, interview rounds 1–5, design direction of 2026-11-21 (see `DECISIONS.md`)
 
@@ -104,9 +104,8 @@ accountsweep/
       instructions.md     # every instruction type with examples
       browser-read.md     # how to read connections/devices pages and pipe them in
       browser-act.md      # how to execute an action card, stop rules
-      troubleshooting.md
   docs/
-  .claude-plugin/  # install the skill in Claude Code from the repo
+  .claude-plugin/  # plugin.json + marketplace.json: install the skill in Claude Code from the repo (D134)
   .github/workflows/
 ```
 
@@ -173,7 +172,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
 | **act** | For each approved item, one at a time in the order chosen: `browser_act` 🤖 with its action card → `mark <item> <result>`. Where the card says `agent_clicks = false`, and for every final delete click, the agent opens the page and guides; the user 👤 clicks. Without a browser (`skip browser`) or a known site, a guided `ask_user` 👤 (URL + steps; done / couldn't / skip) answered with `mark` (D130). Steps on the same page with the same recipe come in one card (`items`, up to 5). After a stop the user can fix (sign-in, password, code, captcha, wrong account), `ask_user` 👤 key `resume`: they do it themselves, then continue (the steps come back) or leave it for later (D133) |
 | **verify** | After a revoke marked done on an app its page listed: `browser_read` 🤖 the same page again (`ingest --kind <page> --verify <item>`, repeated for revokes done together: one read checks them all, D133) → the tool diffs: gone `done_verified`, still listed `failed`, page not read unchanged. Otherwise the result stays `done_user_confirmed` (D131) |
-| **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan, next steps (change passwords at breached sites, 2FA, do the plan yourself until M3; from M3 also what was done, failed and handed to you), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
+| **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan with each step's result (done, checked on the page, failed, left for you, skipped, and why it stopped; kept after the approval ends, D134), next steps (change passwords at breached sites, 2FA, steps to finish yourself or not done yet), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
 
 The state is stored in SQLite, so the sweep can be stopped and resumed at any time (`accountsweep next` continues where it left off).
 
