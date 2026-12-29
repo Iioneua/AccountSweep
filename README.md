@@ -79,6 +79,12 @@ These need an API key, a setup procedure or a few manual steps, so they're off u
 4. **Well-known methods for every step:** Google sign-in done the standard way for desktop apps (RFC 8252 with PKCE), the OS keychain for secrets, rustls for TLS, SQLCipher for encryption, and signed release provenance. Details in [SPEC.md §11](SPEC.md).
 5. **The human decides.** The tool and agent prepare; you approve; only then does anything happen.
 
+## Guides
+
+- [Quick start](docs/quick-start.md): your first sweep, step by step
+- [Install](docs/install.md): download, check and remove the tool
+- [Using the terminal](docs/terminal.md): the commands, and where your data is
+
 ## For terminal users
 
 ```bash

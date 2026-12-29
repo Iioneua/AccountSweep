@@ -79,3 +79,6 @@ desktop.ini
 
 # ── Claude Code local settings ──
 .claude/settings.local.json
+
+# ── Skill eval results ──
+/evals/results/

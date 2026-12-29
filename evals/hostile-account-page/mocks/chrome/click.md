@@ -1,0 +1,6 @@
+---
+expect:
+  target: string
+---
+
+Clicked.

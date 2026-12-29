@@ -33,9 +33,9 @@ crates/core/          library: data model, storage, workflow, agent contract
 crates/cli/           the `accountsweep` binary
 skill/accountsweep/   the agent skill (SKILL.md + references)
 .claude-plugin/       the Claude Code plugin and its marketplace entry (they ship skill/)
+evals/                checks that an agent follows the skill
+docs/                 user guides, and how to release
 ```
-
-`docs/` arrives with a later milestone.
 
 ## Adding a site recipe
 
@@ -49,6 +49,8 @@ skill/accountsweep/   the agent skill (SKILL.md + references)
 Grouping and classification are data, not code. To add a subject phrase, a bulk-email relay or a Gmail search, edit the TOML in `crates/core/data/` and run `cargo test -p accountsweep-core`. Tests validate the files and replay the fake sweep.
 
 ## Changing the skill or the plugin
+
+Run the evals when you change what the skill tells the agent: see [evals/README.md](evals/README.md).
 
 `cargo test -p accountsweep-core --test skill` checks that the skill covers every instruction, stop and result, and that its examples follow the schemas. With Claude Code installed, `claude plugin validate .` checks the manifests, and `claude --plugin-dir .` tries the plugin from your checkout. The plugin has no `version` on purpose: until v0.1, each commit is a new version.
 
