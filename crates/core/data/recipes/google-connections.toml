@@ -5,19 +5,20 @@
 name = "Google Account: third-party connections"
 site = "google.com"
 serves = ["connected_apps"]
-status = "draft"
+status = "verified"
+last_verified = "2026-12-29"
 agent_clicks = true
 
 [actions.revoke]
 url = "https://myaccount.google.com/connections"
 steps = [
     "Find {name} in the list of apps and services connected to the Google Account, and open it.",
-    "Choose the option that removes its access (\"Delete all connections\" or \"Stop using Sign in with Google\"), then confirm.",
+    "Choose \"Delete all\" (\"Remove all links and stop sharing\"), then \"Confirm\".",
 ]
 steps_any = [
     "Show the user the list of apps and services connected to their Google Account; don't remove anything yet.",
-    "Remove only the ones the user names: open each and choose the option that removes its access, then confirm.",
+    "Remove only the ones the user names: open each, choose \"Delete all\", then \"Confirm\".",
 ]
-expect = ["connections to third-party apps", "Third-party apps & services"]
+expect = ["Review your linked apps", "Linked apps"]
 success = "The app is no longer listed among the Google Account's connections."
 fallback = "If the app isn't listed, its access was already removed: say so and report it as done."

@@ -681,14 +681,15 @@ fn recipes_are_listed_shown_and_checked() {
         ids.contains(&"dropbox") && ids.contains(&"generic"),
         "{ids:?}"
     );
-    // None has been followed on a real account yet.
-    assert!(
-        list["data"]
-            .as_array()
-            .expect("list")
-            .iter()
-            .all(|r| r["status"] == "draft")
-    );
+    // Only these have been followed on a real account.
+    let verified: Vec<&str> = list["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter(|r| r["status"] == "verified")
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(verified, ["google-connections"]);
 
     let dropbox = s.call(&["recipes", "show", "dropbox"], None);
     assert_eq!(dropbox["data"]["site"], "dropbox.com");

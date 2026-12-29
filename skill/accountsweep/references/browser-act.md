@@ -4,11 +4,11 @@ One card is one approved step (or a few on the same page). It is the only thing 
 
 ```json
 {"schema":"accountsweep.next.v1","phase":"act","do":"browser_act",
- "say":"Step 1 of 3: revoke Example Notes's access to your Google account. Draft steps: follow their intent and stop at surprises.",
+ "say":"Step 1 of 3: revoke Example Notes's access to your Google account.",
  "item":"acc_0123456789ab","site":"Google Account","action":"revoke",
  "url":"https://myaccount.google.com/connections","stay_on":["google.com"],
- "expect":["connections to third-party apps","Third-party apps & services"],
- "steps":["Find \"Example Notes\" in the list and open it.","Choose the option that removes its access, then confirm."],
+ "expect":["Review your linked apps","Linked apps"],
+ "steps":["Find \"Example Notes\" in the list and open it.","Choose \"Delete all\" (\"Remove all links and stop sharing\"), then \"Confirm\"."],
  "success":"The app is no longer listed among the Google Account's connections.",
  "stop_if":["sign_in","password","two_factor","captcha","payment","different_account","unexpected_warning","wrong_page"],
  "agent_clicks":true,
