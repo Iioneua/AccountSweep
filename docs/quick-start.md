@@ -2,12 +2,13 @@
 
 Find the accounts tied to your Gmail address, see which sites had a known breach, and decide what to do. It needs no API keys and no setup beyond the install.
 
-> **Pre-release.** Parts marked **(M3)** need the browser actions, which aren't merged yet. Until they are, you carry out your plan yourself and the report lists it.
+> **Pre-release.** The browser steps (3 and 7) are built, but **not yet tried on real sites**. Watch them closely.
 
 ## What you need
 
 - [Claude Code](https://code.claude.com/docs/en/overview) on your computer, with the **Gmail connector** turned on.
-- **(M3)** The Claude in Chrome extension, if you want the agent to do the log-outs and revokes for you. Without it, the agent tells you each step and you do it.
+- The Claude in Chrome extension, if you want the agent to do the log-outs and revokes for you. Without it, the agent tells you each step and you do it.
+- The AccountSweep plugin. In Claude Code, run `/plugin install accountsweep --marketplace Iioneua/AccountSweep`.
 - The `accountsweep` tool. The agent installs it for you, or see [Install](install.md).
 
 ## Your first sweep
@@ -18,11 +19,11 @@ Ask:
 
 1. **You agree first.** The tool says what your AI provider will see (sender, subject and date of matching emails) and asks for a yes. Nothing is read before that.
 2. **The agent searches your Gmail** with a fixed set of searches: sign-ups, receipts, password resets, security alerts, notices and newsletters. It never opens an email.
-3. **(M3) It reads your Google and Microsoft account pages,** if you pick that: the names of connected apps and signed-in devices.
+3. **It reads your Google and Microsoft account pages,** if you pick that: the names of connected apps and signed-in devices.
 4. **The tool checks for breaches** against Have I Been Pwned's public list. It downloads the whole list and compares on your computer, so nobody learns which sites you use.
 5. **You get a numbered list,** most urgent first, with a suggestion for each item.
 6. **You choose, then confirm.** The tool reads your plan back, and only your "yes" to that approves it. An approval lasts 24 hours.
-7. **(M3) The agent carries out the plan,** one site at a time, in a window you can watch. It hands over to you at any sign-in, code, CAPTCHA or payment, and you always make the last click that deletes an account.
+7. **The agent carries out the plan,** one site at a time, in a window you can watch. It hands over to you at any sign-in, code, CAPTCHA or payment, and you always make the last click that deletes an account.
 8. **You get a report,** saved as a web page on your computer.
 
 ## Replying to the list
@@ -41,6 +42,7 @@ The actions are `logout`, `revoke`, `delete` and `keep`.
 ## Other things to ask
 
 - "Why do you suggest that for number 3?"
+- "What was done?"
 - "I want to change my choices."
 - "Is there recent news about these sites?" This sends the names of the sites found to a public news index, so the agent asks first.
 - "Stop sharing my email with you."
@@ -60,6 +62,7 @@ The actions are `logout`, `revoke`, `delete` and `keep`.
 | The agent has no Gmail connector | Turn it on in Claude, then ask again. Without it, there is nothing to search |
 | The breach list can't be downloaded | Check your connection and ask again, or tell the agent to go on without it |
 | "The items changed since the list was shown" | Reply to the new list; the numbers may have moved |
+| The agent stops at a sign-in page or a code | Do that part yourself in the browser, then say "continue", or leave it for later |
 | An account is missing | The searches only find accounts that sent you mail you still have |
 
 To use the tool without an agent, see [Using the terminal](terminal.md).

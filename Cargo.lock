@@ -10,6 +10,7 @@ dependencies = [
  "anyhow",
  "clap",
  "jsonschema",
+ "rusqlite",
  "serde",
  "serde_json",
  "time",

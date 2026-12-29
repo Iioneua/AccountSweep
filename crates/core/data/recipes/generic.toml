@@ -1,0 +1,36 @@
+# Any site without a recipe of its own, and any action a site's recipe
+# doesn't have. It has no `site` and no `url`: a card from it opens the
+# item's site (https://<domain>/). The agent clicks on such a site only
+# after the user's OK (SPEC §9), so `agent_clicks` is false.
+
+name = "Any other site"
+serves = ["site", "connected_apps", "devices"]
+status = "draft"
+agent_clicks = false
+
+[actions.logout]
+steps = [
+    "Open the account or security settings (often under the profile picture or name).",
+    "Look for \"Sign out of all sessions\", \"Log out everywhere\" or a list of devices, and sign out of all but this browser.",
+    "No such option? Changing the password usually signs out the other sessions: advise the user to do it.",
+]
+success = "The site confirms the other sessions were signed out, or only this browser is listed."
+
+[actions.revoke]
+steps = [
+    "Open the settings for connected apps, integrations or authorised apps.",
+    "Remove {name}, then confirm.",
+]
+steps_any = [
+    "Open the settings for connected apps, integrations or authorised apps, and show the user the list.",
+    "Remove only the ones the user names, then confirm.",
+]
+success = "The app is no longer listed."
+
+[actions.delete]
+steps = [
+    "Open the account settings and look for \"Delete account\" or \"Close account\" (sometimes under privacy).",
+    "Some sites ask the user to contact support instead: say so.",
+    "Help the user download anything they want to keep first. The final confirmation is the user's.",
+]
+success = "The site confirms the account is deleted or scheduled for deletion."

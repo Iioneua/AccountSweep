@@ -1,0 +1,47 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "act",
+  "do": "browser_act",
+  "say": "Steps 2 and 3 of 4, on one page: revoke the access of 2 apps to your Google account.",
+  "item": "acc_7c21",
+  "items": [
+    "acc_7c21",
+    "acc_9e04"
+  ],
+  "site": "Google Account",
+  "action": "revoke",
+  "url": "https://myaccount.google.com/connections",
+  "stay_on": [
+    "google.com"
+  ],
+  "expect": [
+    "Third-party apps"
+  ],
+  "steps": [
+    "Do the steps below for each of these, one at a time: \"Example Notes\" and \"Example Planner\".",
+    "Click it in the list.",
+    "Click 'Delete all connections' and confirm."
+  ],
+  "success": "The app is no longer listed.",
+  "stop_if": [
+    "sign_in",
+    "password",
+    "two_factor",
+    "captcha",
+    "different_account",
+    "unexpected_warning",
+    "wrong_page"
+  ],
+  "agent_clicks": true,
+  "results": [
+    "done_verified",
+    "done_user_confirmed",
+    "handed_to_user",
+    "failed",
+    "skipped"
+  ],
+  "report_with": [
+    "accountsweep",
+    "mark"
+  ]
+}

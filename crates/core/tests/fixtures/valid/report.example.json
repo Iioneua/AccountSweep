@@ -14,7 +14,8 @@
     "decided_at": "2026-12-08T11:58:00Z",
     "valid_until": "2026-12-09T11:58:00Z",
     "steps": [
-      { "id": "acc_0123456789ab", "site": "Example Shop", "action": "logout", "text": "log out of Example Shop everywhere and change its password" }
+      { "id": "acc_0123456789ab", "site": "Example Shop", "action": "logout", "text": "log out of Example Shop everywhere and change its password",
+        "outcome": { "result": "handed_to_user", "reason": "sign_in", "checked_on_page": false, "at": "2026-12-08T11:59:00Z" } }
     ]
   },
   "next_steps": ["Change your password at Example Shop, and anywhere else you used the same password."],

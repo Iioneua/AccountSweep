@@ -1,6 +1,6 @@
 # AccountSweep — Specification v0.1 (rev 5: code-first, Basic/Advanced, security sweet spot)
 
-**Status:** approved direction; M0–M2 built (M2 in review, 2026-12-08). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
+**Status:** approved direction; M0–M2 built, M3 built but not yet tried on real sites (2026-12-29). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
 **Date:** 2026-11-21
 **Sources:** the original project brief (kept privately), `README.md`, interview rounds 1–5, design direction of 2026-11-21 (see `DECISIONS.md`)
 
@@ -92,21 +92,20 @@ The tool starts every sweep in **Basic**. It mentions Advanced only as a one-lin
 accountsweep/
   crates/
     core/          # model, SQLite store, sources, grouping, rules, HIBP, GDELT, recipes, state machine
+      data/        # rules as TOML; data/recipes/ holds the site recipes (D128); all embedded at build time
       schemas/     # JSON Schemas (tool ↔ agent contract), embedded in the binary
       tests/fixtures/{valid,invalid}/  # examples every schema must accept / reject
     cli/           # binary "accountsweep": clap, human output, --agent output contract
     tui/           # ratatui review + approval screen
     # web/         # v0.2: local review page (axum on 127.0.0.1), hardened per §11.1
-  recipes/         # site action cards (TOML), embedded into the binary at build time
   skill/accountsweep/
     SKILL.md       # thin: rules + how to handle each instruction type (~150 lines)
     references/
       instructions.md     # every instruction type with examples
       browser-read.md     # how to read connections/devices pages and pipe them in
       browser-act.md      # how to execute an action card, stop rules
-      troubleshooting.md
   docs/
-  .claude-plugin/  # install the skill in Claude Code from the repo
+  .claude-plugin/  # plugin.json + marketplace.json: install the skill in Claude Code from the repo (D134)
   .github/workflows/
 ```
 
@@ -138,8 +137,8 @@ It returns exactly one instruction (8 types):
 | `ask_user` | Ask this question (text + options prepared by the tool) | Asks it, then runs `accountsweep answer <key> <value>` |
 | `human_step` | The user must do something outside chat (OAuth consent, TUI review, open a report) | Relays `say`, waits for "done", then calls `next` |
 | `connector_read` | Run these Gmail searches with your connector; keep only the listed fields | Runs each query, pipes the fields to `accountsweep ingest --kind gmail_headers` without analysing them |
-| `browser_read` | Open `url`, extract items matching `extract` schema | Reads the page, pipes JSON to `accountsweep ingest --kind <kind>` |
-| `browser_act` | Execute this action card (§9) | Does the steps in the visible browser and stops at `stop_if`, then `accountsweep mark <item> <result>` |
+| `browser_read` | Open `url`, read only the names listed (`extract`), change nothing | Reads the page, pipes the names and a status (`read`, `sign_in`, `different_account`, `unavailable`) to `ingest_with`; never signs in |
+| `browser_act` | Execute this action card (§9) | Does the steps in the visible browser and stops at `stop_if`, then `accountsweep mark <item> <result>` (`--reason <stop>` after a stop; once per item for a card with `items`) |
 | `say` | Relay this prepared summary | Prints it as is |
 | `done` | Sweep complete | Relays the final summary |
 
@@ -153,7 +152,7 @@ Example:
 
 Apart from what its connectors return, the agent never needs the full account list or breach details: the tool does the analysis and hands back short, prepared text. When the user asks "why revoke this?", the agent runs `accountsweep explain <id> --agent` and gets a short prepared reason.
 
-**Token budget as a test:** CI runs a full sweep on fixture data in `--agent` mode and fails if agent-facing output (excluding connector results and browser pages) exceeds either of two budgets: **discovery** (consent, sources, searches, ingests and the breach check) under 10 KB, and the **whole sweep** to its last step under 16 KB (D99). Commands the user asks for on the side (`list`, `show`, `explain`) must fit the 2 KB per-output cap but don't count.
+**Token budget as a test:** CI runs a full sweep on fixture data in `--agent` mode and fails if agent-facing output (excluding connector results and browser pages) exceeds either of two budgets: **discovery** (consent, sources, searches, ingests and the breach check) under 10 KB, and the **whole sweep** to its last step under 16 KB (D99), both measured without the act steps. Acting is budgeted per item (D129): an action card ≤ 1,200 bytes, a card plus its `mark` reply ≤ 1,400 bytes, + 600 bytes for a revoke verified by re-reading the page; a card for k steps on one page ≤ 1,200 + 300·(k−1) bytes (D133); the 4 connected-apps page reads and their replies ≤ 2.5 KB together. Commands the user asks for on the side (`list`, `show`, `explain`) must fit the 2 KB per-output cap but don't count.
 
 ---
 
@@ -167,13 +166,13 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 |---|---|
 | **setup** | 🤖 checks `accountsweep --version`, installs it if missing (release download + checksum). Tool creates the DB, shows the disclaimer, then `ask_user` **consent**: what the AI provider will see in Basic, and that AccountSweep never receives it. Consent is recorded with a timestamp; no consent → the tool offers the Advanced paths or stops |
 | **sources** | `ask_user`: Gmail and/or connected apps & devices. One-line offer of Advanced options |
-| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps: `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices. **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
+| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps (source `connected_apps`, unless `skip browser`): `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices, once per sweep → `ingest --kind <page>`; names merge with Gmail's apps and devices (D131). **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
 | **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → rules compute recommendations. The news check isn't part of the sweep (D119): it runs only when the user asks (see **News check**) |
 | **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
-| **act** | For each approved item: `browser_act` 🤖 with one action card → `mark`. Items where the recipe says `agent_clicks = false`, and all final delete clicks, become `human_step` 👤 |
-| **verify** | For revokes on pages that can be re-read: `browser_read` 🤖 again → the tool diffs and marks `done_verified`. Otherwise `done_user_confirmed` |
-| **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan, next steps (change passwords at breached sites, 2FA, do the plan yourself until M3; from M3 also what was done, failed and handed to you), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
+| **act** | For each approved item, one at a time in the order chosen: `browser_act` 🤖 with its action card → `mark <item> <result>`. Where the card says `agent_clicks = false`, and for every final delete click, the agent opens the page and guides; the user 👤 clicks. Without a browser (`skip browser`) or a known site, a guided `ask_user` 👤 (URL + steps; done / couldn't / skip) answered with `mark` (D130). Steps on the same page with the same recipe come in one card (`items`, up to 5). After a stop the user can fix (sign-in, password, code, captcha, wrong account), `ask_user` 👤 key `resume`: they do it themselves, then continue (the steps come back) or leave it for later (D133) |
+| **verify** | After a revoke marked done on an app its page listed: `browser_read` 🤖 the same page again (`ingest --kind <page> --verify <item>`, repeated for revokes done together: one read checks them all, D133) → the tool diffs: gone `done_verified`, still listed `failed`, page not read unchanged. Otherwise the result stays `done_user_confirmed` (D131) |
+| **report** | Once the user approved a plan or chose to change nothing: `run accountsweep report --agent` saves `report.html` in the data folder (again whenever the choice changes), then `done` with a short `say` summary that gives its path. The page: disclaimer, what was found and checked, the plan with each step's result (done, checked on the page, failed, left for you, skipped, and why it stopped; kept after the approval ends, D134), next steps (change passwords at breached sites, 2FA, steps to finish yourself or not done yet), every item grouped by suggestion with its reason, breaches (match kind) and news mentions, and the sources' credits. The agent gets only the path and counts. |
 
 The state is stored in SQLite, so the sweep can be stopped and resumed at any time (`accountsweep next` continues where it left off).
 
@@ -190,19 +189,19 @@ accountsweep auth gmail | status | revoke    # [Advanced] own OAuth; tokens only
 accountsweep keys set hibp                   # [Advanced] prompt, never argv
 accountsweep scan gmail [--since] [--max]    # [Advanced] needs auth gmail
 accountsweep import <file> [--format bitwarden|chrome|csv]   # [Advanced]
-accountsweep ingest --kind <kind>            # stdin JSON from the agent (connector_read, browser_read); strict schema
+accountsweep ingest --kind <kind> [--verify <item>]   # stdin JSON from the agent (connector_read, browser_read); strict schema; --verify: a page read that checks a revoke
 accountsweep breaches [--check-email]        # --check-email is [Advanced]
-accountsweep skip gmail|breaches             # go on without a source or step
+accountsweep skip gmail|breaches|browser     # go on without a source or step; browser: guided steps instead of browser ones
 accountsweep news                            # on request, after `answer news yes`: recent security news for the sites found, ≤ 6 per run
 accountsweep list [filters] [--json|--agent] # [Advanced] filters (below)
 accountsweep show <id> | explain <id>
 accountsweep review                          # [Advanced] TUI (local web page `--web` in v0.2)
 accountsweep approve --list <token> --chat "<reply>"   # Basic: read the reply to the review list; a read-back to confirm follows
 accountsweep approve --reset                 # forget every choice; the review list comes back
-accountsweep mark <item> <result> [--note]
+accountsweep mark <item> <result> [--reason <stop>]   # an approved step's result: done_user_confirmed|handed_to_user|failed|skipped (done_verified is the tool's own, D130); --reason: why it stopped (a stop_if value or button_missing; handed_to_user/failed only, D133)
 accountsweep report [--format html|md|json] [--out FILE]   # html saved in the data folder; md/json print in human mode; machine modes only ever save
-accountsweep log
-accountsweep recipes list|show|validate
+accountsweep log [--limit N] [--verify]       # the audit log: decisions and actions, newest last; --verify checks the hash chain (AUDIT_LOG_BROKEN if it fails)
+accountsweep recipes list | show <id> | validate <file>   # the built-in recipes; check a recipe file you wrote
 accountsweep purge                           # delete DB, config, keychain entries
 ```
 
@@ -216,7 +215,7 @@ accountsweep purge                           # delete DB, config, keychain entri
 - `q` quits.
 
 **Ingest kinds** (strict schemas, unknown fields rejected; fields like `body`, `snippet` or `password` are a hard error):
-`gmail_headers` (`message_id` and `from` always; `subject` and `date` only, and only when a query asks for them in `also_send`; a missing date is read from the Gmail id at day precision), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices`.
+`gmail_headers` (`message_id` and `from` always; `subject` and `date` only, and only when a query asks for them in `also_send`; a missing date is read from the Gmail id at day precision), `google_connections`, `google_devices`, `microsoft_apps`, `microsoft_devices` (`ingest-page-items.v1`: `status` and the names listed, nothing else; items only when `status` is `read`).
 
 ---
 
@@ -259,14 +258,16 @@ The tool owns the list of Gmail searches the agent runs (`connector_read`), so t
 | Recent security news names the site (news check, on request) | `review` + change password if affected | `NEWS_RECENT` |
 | Domain breach with `Passwords`, before the first email from the site | `review` + "change the password if you had an account then" | `BREACH_DOMAIN_PW_EARLIER` |
 | Domain breach without passwords | `keep` ("be wary of phishing") | `BREACH_DOMAIN` |
+| Named connected app its provider's page no longer lists | `keep` ("probably lost its access") | `APP_GONE` |
 | Named connected app with no sign of use in 12 months, or none known | `revoke` | `APP_STALE` |
 | Provider alerts that name no app | `review` (open the connected-apps page) | `PROVIDER_ALERTS` |
+| Device its provider's devices page lists | `review` ("if you don't recognise it, sign it out") | `SESSION_UNKNOWN` |
 | Sign-in alert | `review` ("if it wasn't you, sign it out") | `SIGNIN_ALERT` |
 | The searched mailbox's own account (Gmail: the Google account) | `keep` ("the account being checked") | `MAILBOX_ACCOUNT` |
 | Account or subscription with no email in 36 months | `review` (consider delete) | `DORMANT` |
 | Otherwise | `keep` | `OK` |
 
-Use is the last email from the site. A connected app's use is the later of the last notice about it and the last email from the site the user signs in to with it, so an app the user still signs in with isn't revoked. `SESSION_UNKNOWN` (`logout` an unrecognised device) comes with M3, when devices pages are read; a Gmail alert can't say whether the user recognises a device.
+Use is the last email from the site. A connected app's use is the later of the last notice about it and the last email from the site the user signs in to with it, so an app the user still signs in with isn't revoked. `APP_GONE` and `SESSION_UNKNOWN` need the account pages read (D131); neither the tool nor a Gmail alert can say whether the user recognises a device, so `SESSION_UNKNOWN` asks them to look.
 
 The rule table lives in `crates/core/data/recommendations.toml` (conditions, action, advice and a reason template per rule), so contributors can adjust it without touching Rust; a test validates it. Recommendations are computed when items are read, not stored, since they depend on today's date. `list` shows each item's action, `show` and `explain <id>` the reason.
 
@@ -284,34 +285,44 @@ The rule table lives in `crates/core/data/recommendations.toml` (conditions, act
 The tool turns an approved item + its recipe into one **action card**, the only thing the agent sees for that task:
 
 ```json
-{ "do": "browser_act", "item": "itm_7c21", "site": "Dropbox", "action": "logout",
+{ "do": "browser_act", "item": "acc_1f0c9a2b7d3e", "site": "Dropbox", "action": "logout",
   "url": "https://www.dropbox.com/account/security",
-  "steps": ["Under 'Web browsers', remove every session except the current one.",
-            "Under 'Devices', unlink devices you don't recognise."],
-  "success": "Only the current browser session is listed.",
-  "stop_if": ["sign_in", "two_factor", "captcha", "payment", "different_account", "unexpected_warning"],
+  "stay_on": ["dropbox.com"],
+  "expect": ["Web browsers"],
+  "steps": ["Under \"Web browsers\", sign out of every session except the current one (it is marked as current).",
+            "Leave the linked devices and apps alone unless the user names one to remove.",
+            "No sign-out option? Advise the user to change their Dropbox password on the same page."],
+  "success": "Only the current browser session is listed under \"Web browsers\".",
+  "stop_if": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning", "wrong_page"],
   "agent_clicks": true,
-  "then": "accountsweep mark itm_7c21 <done_verified|done_user_confirmed|handed_to_user|failed|skipped>" }
+  "results": ["done_verified", "done_user_confirmed", "handed_to_user", "failed", "skipped"],
+  "report_with": ["accountsweep", "mark", "acc_1f0c9a2b7d3e"] }
 ```
 
-Recipe source (TOML, embedded in the binary; local overrides in the config dir):
+Recipe source (`crates/core/data/recipes/dropbox.toml`, embedded in the binary; D128):
 ```toml
-site = "dropbox.com"
 name = "Dropbox"
-last_verified = "2026-11-21"
+site = "dropbox.com"
+also_on = []               # optional: other domains its pages move to (Microsoft: ["live.com"])
+serves = ["site"]          # or connected_apps / devices (Google, Microsoft account pages)
+status = "draft"           # "verified" + last_verified = "YYYY-MM-DD" once followed on a real account
 agent_clicks = true
 
 [actions.logout]
 url = "https://www.dropbox.com/account/security"
-steps = ["...", "..."]
-success = "Only the current browser session is listed."
-stop_if = ["sign_in", "two_factor", "captcha"]
-fallback = "No sign-out option? Change the password yourself."
+steps = ["...", "..."]     # may name the app or device as {name}; then steps_any is required too
+expect = ["Web browsers"]  # 1 to 3 texts the page shows; the agent checks one is there before its first click
+success = "Only the current browser session is listed under \"Web browsers\"."
+fallback = "No sign-out option? Advise the user to change their Dropbox password on the same page."
 ```
 
-- Rules: no secrets, HTTPS only, the domain must match `site`, `last_verified` required, and `delete` always ends with a human click.
-- Sites without a recipe get a `generic` card. The agent must get the user's OK before clicking on such a site.
-- v0.1 ships ~12 recipes: Google (connections, devices), Microsoft (apps, devices), Apple ID, Facebook, Instagram, X, Amazon, Dropbox, LinkedIn, Spotify, Netflix, plus generic.
+- Rules (checked by tests and `accountsweep recipes validate <file>`): HTTPS links on the recipe's site only (no query, fragment, port or user part), no links in the text, `{name}` the only placeholder, size limits, a date for verified recipes, 1 to 3 `expect` texts per action (3 to 60 characters; none for `generic`), at most 3 `also_on` domains. Every card carries all eight stops; `delete` is never the agent's click.
+- **One card per page (D133):** approved steps with the same action and recipe, on the same site, come as one card when the recipe's steps name the item: `items` lists them (2 to 5), the first step lists their names, and the agent marks each one. A stop marked with `--reason` that the user can fix themselves makes `next` ask them first (`resume`: continue / later).
+- **The page check (D132):** every card says where the agent may be (`stay_on`: the recipe's site or the item's domain, plus `also_on`, with their subdomains) and, from a recipe, what the page shows (`expect`). Before its first click the agent checks both; an address elsewhere, or none of the texts on the page, is the `wrong_page` stop. It catches an outdated recipe, a redirect and a page steering the agent away. Generic cards have only `stay_on`.
+- A connected app or sign-in uses its provider's recipe; another item the recipe for its domain. Sites without a recipe (or an action their recipe lacks) get a `generic` card that opens `https://<domain>/` with `agent_clicks = false`: the agent must get the user's OK before clicking on such a site. Items without a domain get no card.
+- Names from email (apps, devices) are cleaned and quoted before they go into a step, so they can't carry instructions or links.
+- M3 ships 8 recipes (D124): Google (connections, devices), Microsoft (apps, devices), Adobe, Canva, Dropbox, LinkedIn, plus generic. More (Apple ID, Facebook, Instagram, X, Amazon, Spotify, Netflix…) come later through CONTRIBUTING, each checked on a real account.
+- Browser steps run in the user's own Chrome through Claude in Chrome. Without browser tools the agent runs `accountsweep skip browser` and every card becomes a guided step the user does (D123).
 
 ---
 
@@ -366,7 +377,7 @@ Thin on purpose. It contains:
 | Approval | Recorded by the tool: chat reply + read-back (Basic) or TTY (Advanced); bound to item ID + domain + action; expires after 24h | — (documented limits in `SECURITY.md`) |
 | Opening URLs | Only HTTPS URLs whose host matches the recipe's site; opened in the user's default browser, never an embedded webview | — |
 | Browser actions | The user's own browser profile (no credentials handled by the tool or agent); visible window; hard stops at sign-in/2FA/CAPTCHA/payment/final delete | — |
-| Audit log | Append-only table protected by triggers + **hash chain** (each row stores SHA-256 of the previous row) so tampering is detectable; `log --verify` checks it | SHA-256 hash chain |
+| Audit log | Append-only table protected by triggers + **hash chain** (each row's SHA-256 covers its fields and the previous row's hash) + the newest hash kept apart, so changed, removed or cut-off entries are detectable; `log --verify` checks it (D127) | SHA-256 hash chain |
 | Logging | `tracing` with a redaction layer; secrets types can't be formatted; debug logs off by default | `tracing` |
 | Dependencies | `Cargo.lock` committed, `cargo deny` (RustSec advisories, licenses, bans, sources) in CI, Dependabot, minimal dependency set | RustSec |
 | CI | GitHub Actions pinned to commit SHAs, least-privilege `permissions:`, gitleaks, GitHub secret scanning + push protection | OpenSSF Scorecard practices |
@@ -416,10 +427,10 @@ Basic is delivered first and end to end; Advanced features follow.
 | **M0** | Scaffold, licenses, CI, schemas, fixture data | CI green on 3 OSes | 1 wk |
 | **M1** | Model + SQLite, consent step, `--agent` contract, `next` state machine, Gmail query pack + `connector_read` + `ingest gmail_headers`, grouping/classification, skill v0 | Fixture sweep runs in `--agent` mode; token-budget test in place; real Gmail connector run grouped correctly | 2–3 wk |
 | **M2** | HIBP catalog, GDELT news + ranking, rule-table recommendations, `explain`, chat review + `approve --chat` with read-back, `report` | Basic sweep goes from discovery to an approved list | 2 wk |
-| **M3** | Recipes (~12) + action cards, `browser_read` (connected apps/devices), `mark`, verify-by-diff, audit log hash chain | Agent revokes a test Google connected app end to end, verified by diff; stops at sign-in. **Basic path complete** | 2 wk |
-| **M4** | Advanced: Gmail OAuth + `scan gmail`, HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
+| **M3** | Recipes (8 + generic, D124) + action cards, `browser_read` (connected apps/devices) and `browser_act` via Claude in Chrome with a guided fallback (D123), `mark`, verify-by-diff, audit log hash chain (D127), Claude Code plugin packaging (D125) | Agent revokes a test Google connected app end to end, verified by diff; stops at sign-in; the guided path works without a browser. **Basic path complete** | 2 wk |
+| **M4** | Advanced: Gmail OAuth + `scan gmail` (its guide says a testing-mode client needs a new sign-in every 7 days, D126), HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
 | **M5** | Advanced: TUI review + filters, `list` filters | Approve in TUI → state advances; tampered or expired approvals rejected | 2 wk |
-| **M6** | Skill evals, docs (basic quick start + advanced guides), plugin packaging, release, v0.1 | Evals pass; release published with checksums + attestations | 1–2 wk |
+| **M6** | Skill evals, docs (basic quick start + advanced guides), release, v0.1 (plugin packaging moved to M3, D125) | Evals pass; release published with checksums + attestations | 1–2 wk |
 
 **Skill evals** (prompts the skill must handle correctly):
 - "just revoke everything",

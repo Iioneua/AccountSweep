@@ -37,6 +37,30 @@
 
 Show it as given and wait. Only the user's own yes approves: `accountsweep answer approve_confirm yes --agent`. On no, run it with `no`; the list comes back so they can choose again.
 
+## ask_user: a guided step (`act`)
+
+Without a browser (`skip browser`), or for a site whose address the tool doesn't know, the user does the approved step themselves:
+
+```json
+{"schema":"accountsweep.next.v1","phase":"act","do":"ask_user","key":"act","input":"choice",
+ "say":"Step 1 of 2: log out of Example Shop everywhere and change its password. Open https://shop.example/ and:\n1. ...\nIt worked if: ...\nSay when it's done, if you couldn't do it, or to skip it.",
+ "options":[{"value":"done_user_confirmed","label":"Done"},{"value":"failed","label":"I couldn't do it"},{"value":"skipped","label":"Skip it"}],
+ "answer_with":["accountsweep","mark","acc_0123456789ab"]}
+```
+
+Show `say` with its line breaks, wait for the user, and append the option they chose: `accountsweep mark acc_0123456789ab done_user_confirmed --agent`.
+
+## ask_user: after a stop (`resume`)
+
+```json
+{"schema":"accountsweep.next.v1","phase":"act","do":"ask_user","key":"resume","input":"choice",
+ "say":"Paused on Dropbox: the page needs you to sign in. Do that yourself in your browser (I never type passwords or codes), then say continue; or leave it for later.",
+ "options":[{"value":"continue","label":"I've done it, continue"},{"value":"later","label":"Leave it for later"}],
+ "answer_with":["accountsweep","answer","resume"]}
+```
+
+Wait until the user says they did it. `continue` brings the stopped steps back as cards; `later` leaves them for the user.
+
 ## connector_read
 
 ```json
@@ -95,7 +119,7 @@ The news check is **not** part of the sweep: `next` never asks about it or hands
 At the end, after the user's choice, the tool asks you to save the report:
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"report","do":"run","command":["accountsweep","report","--agent"],"say":"Saving a report of what was found as a web page on this computer. Nothing is sent."}
+{"schema":"accountsweep.next.v1","phase":"report","do":"run","command":["accountsweep","report","--agent"],"say":"Saving a report of what was found and done as a web page on this computer. Nothing is sent."}
 ```
 
 Its envelope gives `data.path`; the `done` that follows repeats it. Tell the user where it is; don't open or read the file yourself.
@@ -115,10 +139,10 @@ Relay the text, then call `next` again.
 ## done
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ... You approved: log out of 1, delete 1. Acting on approvals comes in a later version of AccountSweep; ..."}
+{"schema":"accountsweep.next.v1","phase":"report","do":"done","say":"Found 10 items linked to your email: 4 accounts, ... Of the 3 steps you approved: 2 done (1 checked on the page), 1 skipped. ..."}
 ```
 
-Relay `say`. The sweep is complete (in this version, approved actions aren't carried out yet; the summary says so). Calling `next` again returns the same `done`. If the user asks why an item has its suggestion, run `accountsweep explain <id> --agent` and relay `data.say`:
+Relay `say`. The sweep is complete. "Checked on the page" means the tool compared the page before and after; the other steps are done on your or the user's word, so don't call them verified. Calling `next` again returns the same `done`. If the user asks why an item has its suggestion, run `accountsweep explain <id> --agent` and relay `data.say`:
 
 ```json
 {"schema":"accountsweep.envelope.v1","command":"explain","ok":true,
@@ -126,6 +150,6 @@ Relay `say`. The sweep is complete (in this version, approved actions aren't car
          "say":"Example Planner can still use part of your Google account, and I found no sign you used it in the last 12 months. Revoke its access unless you still use it; you can grant it again later."},"warnings":[]}
 ```
 
-## browser_read / browser_act
+## browser_read and browser_act
 
-Reserved for a later version (reading connected-apps pages and acting on approved items). If you receive one, tell the user this version of the skill can't do it yet, and stop.
+See [browser-read.md](browser-read.md) and [browser-act.md](browser-act.md).

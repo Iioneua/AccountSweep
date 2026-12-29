@@ -29,6 +29,22 @@ const DISCOVERY_BUDGET_BYTES: usize = 10 * 1024;
 /// own connectors and anything the user asks for on the side, such as `list`.
 const SWEEP_BUDGET_BYTES: usize = 16 * 1024;
 
+/// One approved step's instruction (a card, or its guided step), D129.
+const CARD_BUDGET_BYTES: usize = 1200;
+
+/// One approved step's instruction plus its `mark` reply, D129.
+const ITEM_BUDGET_BYTES: usize = 1400;
+
+/// A card for two steps on one page: a card's budget plus 300 bytes per
+/// extra item (D133). With its marks it stays within two items' budget.
+const GROUP_CARD_BUDGET_BYTES: usize = CARD_BUDGET_BYTES + 300;
+
+/// The four account-page reads and their replies, together (D129).
+const PAGES_BUDGET_BYTES: usize = 2560;
+
+/// A page read that checks a revoke, and its reply (D129).
+const VERIFY_BUDGET_BYTES: usize = 600;
+
 struct TempHome(PathBuf);
 
 impl TempHome {
@@ -296,6 +312,60 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     confirm.push("yes".into());
     let args: Vec<&str> = confirm[1..].iter().map(String::as_str).collect();
     assert_eq!(s.call(&args, None)["ok"], true);
+    let before_acting = s.bytes;
+
+    // Acting, one approved step at a time, each answered with `mark`. Its
+    // cost is budgeted per item (D129), not in the sweep's budget.
+    // 1) Example Shop has no recipe: the generic card; the agent opens the
+    //    page and the user clicks.
+    let (card, card_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(card["phase"], "act");
+    assert_eq!(card["do"], "browser_act", "{card}");
+    assert_eq!(card["url"], "https://shop.example/");
+    assert_eq!(card["agent_clicks"], false);
+    assert!(
+        card["say"]
+            .as_str()
+            .expect("say")
+            .starts_with("Step 1 of 2: log out of Example Shop everywhere"),
+        "{card}"
+    );
+    let mut report_with: Vec<String> =
+        serde_json::from_value(card["report_with"].clone()).expect("argv");
+    report_with.push("done_user_confirmed".into());
+    let args: Vec<&str> = report_with[1..].iter().map(String::as_str).collect();
+    let (marked, mark_bytes) = s.call_aside(&args, None);
+    assert_eq!(marked["data"]["result"], "done_user_confirmed", "{marked}");
+    assert!(card_bytes <= CARD_BUDGET_BYTES, "card: {card_bytes} bytes");
+    assert!(
+        card_bytes + mark_bytes <= ITEM_BUDGET_BYTES,
+        "card + mark: {} bytes",
+        card_bytes + mark_bytes
+    );
+    // 2) The game is known only by name: no page to open, so the user does
+    //    it, guided, and their answer goes to `mark`.
+    let (step, step_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(step["do"], "ask_user", "{step}");
+    assert_eq!(
+        (step["phase"].as_str(), step["key"].as_str()),
+        (Some("act"), Some("act"))
+    );
+    assert!(
+        step["say"]
+            .as_str()
+            .expect("say")
+            .contains("I don't know this site's address"),
+        "{step}"
+    );
+    let mut answer: Vec<String> =
+        serde_json::from_value(step["answer_with"].clone()).expect("argv");
+    assert_eq!(answer[1], "mark");
+    answer.push("skipped".into());
+    let args: Vec<&str> = answer[1..].iter().map(String::as_str).collect();
+    let (marked, mark_bytes) = s.call_aside(&args, None);
+    assert_eq!(marked["data"]["result"], "skipped", "{marked}");
+    assert!(step_bytes + mark_bytes <= ITEM_BUDGET_BYTES);
+    assert_eq!(s.bytes, before_acting);
 
     // The report: saved as a web page in the data folder. The agent gets
     // its path and counts, never the account list.
@@ -318,7 +388,7 @@ fn full_basic_sweep_in_agent_mode_stays_within_token_budget() {
     assert_eq!(i["do"], "done");
     let say = i["say"].as_str().expect("say");
     assert!(
-        say.contains("You approved: log out of 1, delete 1."),
+        say.contains("Of the 2 steps you approved: 1 done, 1 skipped."),
         "{say}"
     );
     assert!(
@@ -548,6 +618,116 @@ fn consent_reset_forgets_the_answer() {
 }
 
 #[test]
+fn the_audit_log_lists_decisions_and_verifies_its_chain() {
+    let mut s = AgentSession::new("audit-log");
+    assert_eq!(s.call(&["log"], None)["data"]["entries"], 0);
+    s.call(&["answer", "consent", "yes"], None);
+    s.call(&["answer", "sources", "gmail"], None);
+    s.call(&["consent", "--reset"], None);
+
+    let log = s.call(&["log"], None);
+    assert_eq!(log["data"]["entries"], 3);
+    let events: Vec<&str> = log["data"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|e| e["event"].as_str().expect("event"))
+        .collect();
+    assert_eq!(
+        events,
+        ["consent_given", "sources_chosen", "consent_withdrawn"]
+    );
+    assert_eq!(log["data"]["items"][1]["detail"], "gmail");
+    // Hashes stay in the database; the output has no use for them.
+    assert!(log["data"]["items"][0].get("hash").is_none());
+    let newest = s.call(&["log", "--limit", "1"], None);
+    assert_eq!(newest["data"]["shown"], 1);
+    assert_eq!(newest["data"]["items"][0]["event"], "consent_withdrawn");
+
+    let ok = s.call(&["log", "--verify"], None);
+    assert_eq!(ok["data"]["intact"], true);
+    assert_eq!(ok["data"]["entries"], 3);
+
+    // Changed behind the tool's back: the check fails with its own code.
+    let db = rusqlite::Connection::open(s.home.0.join("accountsweep.db")).expect("opens");
+    db.execute_batch(
+        "DROP TRIGGER audit_log_no_update;
+         UPDATE audit_log SET event = 'consent_refused' WHERE seq = 1;",
+    )
+    .expect("tampers");
+    let broken = s.refused(&["log", "--verify"]);
+    assert_eq!(broken["error"]["code"], "AUDIT_LOG_BROKEN");
+    assert!(
+        broken["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("entry 1"),
+        "{broken}"
+    );
+}
+
+#[test]
+fn recipes_are_listed_shown_and_checked() {
+    let mut s = AgentSession::new("recipes");
+    let list = s.call(&["recipes", "list"], None);
+    let ids: Vec<&str> = list["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids.len(), 9);
+    assert!(
+        ids.contains(&"dropbox") && ids.contains(&"generic"),
+        "{ids:?}"
+    );
+    // None has been followed on a real account yet.
+    assert!(
+        list["data"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .all(|r| r["status"] == "draft")
+    );
+
+    let dropbox = s.call(&["recipes", "show", "dropbox"], None);
+    assert_eq!(dropbox["data"]["site"], "dropbox.com");
+    assert_eq!(dropbox["data"]["actions"], serde_json::json!(["logout"]));
+    assert_eq!(
+        s.refused(&["recipes", "show", "nope"])["error"]["code"],
+        "NOT_FOUND"
+    );
+
+    // A contributor's file: checked with the same rules.
+    let good = s.home.0.join("example.toml");
+    std::fs::create_dir_all(&s.home.0).expect("dir");
+    std::fs::write(
+        &good,
+        "name = \"Example\"\nsite = \"example.com\"\nserves = [\"site\"]\nstatus = \"draft\"\nagent_clicks = true\n\n[actions.logout]\nurl = \"https://example.com/security\"\nsteps = [\"Sign out of every other session.\"]\nexpect = [\"Your sessions\"]\nsuccess = \"Only this browser is listed.\"\n",
+    )
+    .expect("writes");
+    let ok = s.call(&["recipes", "validate", good.to_str().expect("path")], None);
+    assert_eq!(ok["data"]["id"], "example");
+    let bad = s.home.0.join("bad.toml");
+    std::fs::write(
+        &bad,
+        std::fs::read_to_string(&good)
+            .expect("reads")
+            .replace("https://example.com/security", "https://evil.test/security"),
+    )
+    .expect("writes");
+    let refused = s.refused(&["recipes", "validate", bad.to_str().expect("path")]);
+    assert_eq!(refused["error"]["code"], "SCHEMA_VIOLATION");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("stay on example.com"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn version_flag_prints_crate_version() {
     let out = run(&["--version"]);
     assert!(out.status.success());
@@ -706,4 +886,140 @@ fn report_formats_go_to_files_or_the_terminal_never_to_the_agent() {
     assert!(run(&["--home", &h, "purge", "--yes"]).status.success());
     assert!(!home.0.join("report.html").exists());
     assert!(!home.0.join("report.md").exists());
+}
+
+/// Run `argv` (an instruction's command, without the binary) as an aside.
+fn argv(v: &Value) -> Vec<String> {
+    serde_json::from_value::<Vec<String>>(v.clone()).expect("argv")[1..].to_vec()
+}
+
+#[test]
+fn account_pages_and_a_checked_revoke_stay_within_budget() {
+    let mut s = AgentSession::new("pages");
+    s.call(&["next"], None);
+    s.call(&["answer", "consent", "yes"], None);
+    let i = s.call(&["next"], None);
+    let options: Vec<&str> = i["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .map(|o| o["value"].as_str().expect("value"))
+        .collect();
+    assert_eq!(options, ["gmail", "connected_apps"]);
+    s.call(&["answer", "sources", "gmail,connected_apps"], None);
+    s.run_searches(sweep_file);
+
+    // The four pages, read in the user's browser. Google lists two apps
+    // and a device; Microsoft asks to sign in.
+    let mut page_bytes = 0;
+    for (kind, status, names) in [
+        (
+            "google_connections",
+            "read",
+            vec!["Example Notes", "Example Planner"],
+        ),
+        ("google_devices", "read", vec!["Windows"]),
+        ("microsoft_apps", "sign_in", vec![]),
+        ("microsoft_devices", "sign_in", vec![]),
+    ] {
+        let (i, bytes) = s.call_aside(&["next"], None);
+        assert_eq!(
+            (i["do"].as_str(), i["kind"].as_str()),
+            (Some("browser_read"), Some(kind)),
+            "{i}"
+        );
+        let items: Vec<Value> = names
+            .iter()
+            .map(|n| serde_json::json!({ "name": n }))
+            .collect();
+        let input = serde_json::json!({
+            "schema": "accountsweep.ingest.page_items.v1",
+            "kind": kind,
+            "status": status,
+            "items": items,
+        })
+        .to_string();
+        let args = argv(&i["ingest_with"]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (reply, reply_bytes) = s.call_aside(&args, Some(&input));
+        assert_eq!(reply["ok"], true, "{reply}");
+        page_bytes += bytes + reply_bytes;
+    }
+    assert!(
+        page_bytes <= PAGES_BUDGET_BYTES,
+        "pages: {page_bytes} bytes"
+    );
+
+    seed_catalog(&s.home);
+    s.call(&["next"], None);
+    s.call(&["breaches"], None);
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "review");
+    let mut reply = argv(&i["answer_with"]);
+    reply.push("suggested".into());
+    let args: Vec<&str> = reply.iter().map(String::as_str).collect();
+    assert_eq!(s.call(&args, None)["data"]["items"], 3);
+    s.call(&["answer", "approve_confirm", "yes"], None);
+
+    // 1) The shop's logout.
+    let (card, _) = s.call_aside(&["next"], None);
+    assert_eq!(card["do"], "browser_act", "{card}");
+    assert!(card.get("items").is_none(), "{card}");
+    let mut args = argv(&card["report_with"]);
+    args.push("done_user_confirmed".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(s.call_aside(&args, None).0["ok"], true);
+
+    // 2) and 3) The two revokes, on the same page: one card. Example
+    // Notes' is done, then checked; Example Planner's is skipped.
+    let (card, card_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(card["do"], "browser_act", "{card}");
+    let items: Vec<String> = card["items"]
+        .as_array()
+        .expect("a card for both")
+        .iter()
+        .map(|v| v.as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(items.len(), 2, "{card}");
+    let mut group_bytes = card_bytes;
+    for (item, result) in items.iter().zip(["done_user_confirmed", "skipped"]) {
+        let mut args = argv(&card["report_with"]);
+        args.extend([item.clone(), result.into()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (reply, bytes) = s.call_aside(&args, None);
+        assert_eq!(reply["ok"], true, "{reply}");
+        group_bytes += bytes;
+    }
+    assert!(
+        card_bytes <= GROUP_CARD_BUDGET_BYTES && group_bytes <= 2 * ITEM_BUDGET_BYTES,
+        "group: card {card_bytes} bytes, with marks {group_bytes}"
+    );
+    let (check, check_bytes) = s.call_aside(&["next"], None);
+    assert_eq!(
+        (check["do"].as_str(), check["phase"].as_str()),
+        (Some("browser_read"), Some("verify")),
+        "{check}"
+    );
+    let args = argv(&check["ingest_with"]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let input = r#"{"schema":"accountsweep.ingest.page_items.v1","kind":"google_connections","status":"read","items":[{"name":"Example Planner"}]}"#;
+    let (verdict, verdict_bytes) = s.call_aside(&args, Some(input));
+    assert_eq!(
+        verdict["data"]["verified"][0]["result"], "done_verified",
+        "{verdict}"
+    );
+    assert!(
+        check_bytes + verdict_bytes <= VERIFY_BUDGET_BYTES,
+        "check: {} bytes",
+        check_bytes + verdict_bytes
+    );
+    let i = s.call(&["next"], None);
+    assert_eq!(i["phase"], "report");
+    s.call(&["report"], None);
+    let i = s.call(&["next"], None);
+    let say = i["say"].as_str().expect("say");
+    assert!(
+        say.contains("Of the 3 steps you approved: 2 done (1 checked on the page), 1 skipped."),
+        "{say}"
+    );
 }

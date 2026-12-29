@@ -11,10 +11,10 @@ The agent drives these commands for you, but they also work by hand. `accountswe
 | `accountsweep breaches` | Checks the sites found against the public breach list |
 | `accountsweep approve --reset` | Forgets your choices and shows the list again |
 | `accountsweep report` | Saves the report as a web page |
+| `accountsweep log` | Shows what was decided and done; `--verify` checks that no entry was changed |
+| `accountsweep recipes list` | Lists the sites it has log-out or revoke steps for |
 | `accountsweep consent` | Shows what you agreed to; `--reset` withdraws it |
 | `accountsweep purge --yes` | Deletes all local data |
-
-**(M3)** The browser actions add `accountsweep log` (what was decided and done; `--verify` checks that no entry was changed) and `accountsweep recipes list` (the sites it has steps for). They aren't merged yet.
 
 Searching Gmail needs an agent with a Gmail connector. The tool can't sign in to Gmail by itself yet.
 

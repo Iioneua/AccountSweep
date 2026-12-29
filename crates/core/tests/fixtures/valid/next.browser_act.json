@@ -2,10 +2,16 @@
   "schema": "accountsweep.next.v1",
   "phase": "act",
   "do": "browser_act",
-  "item": "itm_7c21",
+  "item": "acc_7c21",
   "site": "Example Notes",
   "action": "revoke",
   "url": "https://notes.example/account/security",
+  "stay_on": [
+    "notes.example"
+  ],
+  "expect": [
+    "Connected apps"
+  ],
   "steps": [
     "Open 'Connected apps'.",
     "Click 'Remove' next to the approved app."
@@ -16,7 +22,8 @@
     "two_factor",
     "captcha",
     "different_account",
-    "unexpected_warning"
+    "unexpected_warning",
+    "wrong_page"
   ],
   "agent_clicks": true,
   "results": [
@@ -29,6 +36,6 @@
   "report_with": [
     "accountsweep",
     "mark",
-    "itm_7c21"
+    "acc_7c21"
   ]
 }

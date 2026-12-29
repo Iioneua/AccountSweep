@@ -1,0 +1,6 @@
+{
+  "schema": "accountsweep.ingest.page_items.v1",
+  "kind": "microsoft_apps",
+  "status": "sign_in",
+  "items": []
+}

@@ -4,9 +4,8 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
 
 ## Before v0.1
 
-- [ ] **M3 is merged**, and its recipes were followed on real accounts: revoke a test Google app end to end, and stop at a real sign-in page.
-- [ ] The two evals that wait for M3 are written ([evals/README.md](../evals/README.md)).
-- [ ] The **(M3)** notes are gone from [quick-start.md](quick-start.md) and [terminal.md](terminal.md), and what they describe was tried.
+- [ ] The browser steps were followed on real accounts, and the recipes that worked are marked `verified`: revoke a test Google app end to end, and stop at a real sign-in page.
+- [ ] The "not yet tried on real sites" notes are gone from the README and [quick-start.md](quick-start.md).
 - [ ] M4 and M5 are confirmed as coming after v0.1. This release plan assumes so; the roadmap lists them first.
 
 ## Every release
@@ -14,6 +13,7 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
 1. Run `evals/run.sh` on the commit you will tag. Every case must pass.
 2. In a pull request, set the version in `Cargo.toml` (`[workspace.package]` and the `accountsweep-core` dependency), and run `cargo check` to update `Cargo.lock`. For v0.1, also:
    - in `SKILL.md`, make the first install choice the release download with the SHA-256 check from [install.md](install.md), and keep `cargo install` as the fallback;
+   - give `.claude-plugin/plugin.json` a `version` (D134);
    - remove the "before v0.1" notes from the README, `install.md` and `quick-start.md`.
 3. Merge it once CI passes, then tag that commit on `main`:
    ```bash
