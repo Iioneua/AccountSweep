@@ -49,15 +49,15 @@ No browser connector? Step 2 is skipped, and in step 6 the agent tells you what 
 
 No API keys, no OAuth setup, no terminal needed.
 
-**What reaches your AI provider in Basic mode:** the sender, subject and date of the emails the searches match, the review list shown in chat, and the pages the agent opens during actions. Before anything is read, the tool asks for your consent and says exactly this. You're choosing to trust your AI provider (e.g. Anthropic, for Claude) with that data. **The AccountSweep project never receives any of it:** there are no servers and no telemetry. If you'd rather keep your email headers away from the AI model entirely, use the Advanced Gmail scan.
+**What reaches your AI provider in Basic mode:** the sender, subject and date of the emails the searches match, the review list shown in chat, and the pages the agent opens during actions. Before anything is read, the tool asks for your consent and says exactly this. You're choosing to trust your AI provider (e.g. Anthropic, for Claude) with that data. **The AccountSweep project never receives any of it:** there are no servers and no telemetry. If you'd rather keep your email headers away from the AI model entirely, use the [Advanced Gmail connection](docs/advanced/gmail-oauth.md).
 
 ## Advanced use (opt-in, one feature at a time)
 
-These need an API key, a setup procedure or a few manual steps, so they're off unless you ask for them:
+These need an API key, a setup procedure or a few manual steps, so they're off unless you ask for them. So far only the own Gmail connection is built, and it hasn't been tried on a real mailbox yet:
 
 | Feature | What it adds | What it needs |
 |---|---|---|
-| **Own Gmail connection** | The tool reads your inbox headers directly over Google's read-only `gmail.metadata` access. Headers never pass through the AI model, and the scan covers the whole inbox | Creating your own Google OAuth client (step-by-step guide, ~10 min) |
+| **Own Gmail connection** | The tool reads your inbox headers directly over Google's read-only `gmail.metadata` access. Headers never pass through the AI model, and the scan can cover the whole inbox | Creating your own Google OAuth client ([step-by-step guide](docs/advanced/gmail-oauth.md), ~10 min), and a new sign-in every 7 days |
 | **Per-email breach check** | Checks your *address* (not just the site) against Have I Been Pwned | A paid HIBP API key, stored in your OS keychain |
 | **Password-manager import** | Adds sites from a Bitwarden or Chrome/Edge export. The tool drops passwords as it reads, and the agent never opens the file | Exporting the file yourself |
 | **Encrypted local database** | Encrypts the tool's local database (SQLCipher, AES-256) with a key kept in your OS keychain. Basic stores it in your user folder with user-only access | Installing the encrypted build |
@@ -84,6 +84,7 @@ These need an API key, a setup procedure or a few manual steps, so they're off u
 - [Quick start](docs/quick-start.md): your first sweep, step by step
 - [Install](docs/install.md): download, check and remove the tool
 - [Using the terminal](docs/terminal.md): the commands, and where your data is
+- [Connect your Gmail directly](docs/advanced/gmail-oauth.md) (Advanced): keep your emails away from the AI
 
 ## For terminal users
 
@@ -138,7 +139,7 @@ Recipes may only link to the site itself over HTTPS, and their text may hold no 
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
 - [ ] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification ✓, report and skill ✓, Claude Code plugin ✓; left: following the recipes on real accounts (**then Basic is complete**)
-- [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
+- [ ] **M4:** Advanced: own Gmail OAuth ✓; left: per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
 - [ ] **M6:** skill evals, docs, release workflow, v0.1
 

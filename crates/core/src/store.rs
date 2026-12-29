@@ -25,7 +25,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -223,6 +223,14 @@ CREATE TABLE page_items (
 ) STRICT;
 ";
 
+/// The tool's own Gmail scan (Advanced): which messages it has read, so none
+/// is fetched twice. Only a hash of each id is kept.
+const MIGRATION_10: &str = "
+CREATE TABLE gmail_scanned (
+    message_hash TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+";
+
 /// `meta` key: when the breach catalog was downloaded (RFC 3339).
 const CATALOG_FETCHED_AT: &str = "hibp_catalog_fetched_at";
 /// `meta` key: when items were last matched against the catalog.
@@ -282,7 +290,7 @@ pub fn default_home() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "AccountSweep").map(|d| d.data_local_dir().to_path_buf())
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
@@ -444,6 +452,7 @@ impl Store {
             (7, MIGRATION_7),
             (8, MIGRATION_8),
             (9, MIGRATION_9),
+            (10, MIGRATION_10),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -452,7 +461,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 9, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 10, "add the new migration above");
         Ok(())
     }
 
@@ -561,64 +570,7 @@ impl Store {
     ) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
         let ts = now();
-        let mut new = 0u32;
-        let mut new_items = 0u32;
-        let mut touched = BTreeSet::new();
-        let mut new_app = false;
-        for s in sightings {
-            let known: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sightings WHERE source = 'gmail' AND message_hash = ?1)",
-                [&s.message_hash],
-                |r| r.get(0),
-            )?;
-            if known {
-                continue;
-            }
-            new_items += u32::try_from(tx.execute(
-                "INSERT OR IGNORE INTO accounts
-                   (id, site, domain, kind, label, provider, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![
-                    s.account_id,
-                    s.site,
-                    s.domain,
-                    s.kind.as_str(),
-                    s.label,
-                    s.provider,
-                    ts
-                ],
-            )?)
-            .unwrap_or(0);
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO sightings
-                   (account_id, source, category, seen_on, sender_domain, message_hash)
-                 VALUES (?1, 'gmail', ?2, ?3, ?4, ?5)",
-                params![
-                    s.account_id,
-                    s.category.as_str(),
-                    s.seen_on,
-                    s.sender_domain,
-                    s.message_hash
-                ],
-            )?;
-            if inserted > 0 {
-                new += 1;
-                touched.insert(s.account_id.clone());
-                new_app |= s.kind == AccountType::ThirdPartyApp && s.label.is_some();
-            }
-        }
-        // A new named app may belong to a site found earlier: look at every
-        // site item again. Otherwise only the items this batch touched.
-        if new_app {
-            let mut stmt = tx.prepare("SELECT id FROM accounts WHERE provider IS NULL")?;
-            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                touched.insert(id?);
-            }
-        }
-        let apps = connected_apps(&tx)?;
-        for id in &touched {
-            refresh_account(&tx, id, &ts, &apps)?;
-        }
+        let (new, new_items) = add_sightings(&tx, sightings, &ts)?;
         tx.execute(
             "INSERT INTO query_runs (query_id, items, ran_at, rounds, last_received, last_new_items)
              VALUES (?1, ?2, ?3, 1, ?4, ?5)
@@ -635,6 +587,39 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(new)
+    }
+
+    /// Store what the tool's own Gmail scan read: the sightings, and the
+    /// hash of every message read (also those that gave no sighting).
+    /// Returns how many sightings were new.
+    pub fn record_scan(&self, read: &[String], sightings: &[NewSighting]) -> Result<u32> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (new, _) = add_sightings(&tx, sightings, &now())?;
+        {
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO gmail_scanned (message_hash) VALUES (?1)")?;
+            for hash in read {
+                insert.execute([hash])?;
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Whether the tool's own Gmail scan already read a message.
+    pub fn is_scanned(&self, message_hash: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gmail_scanned WHERE message_hash = ?1)",
+            [message_hash],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many messages the tool's own Gmail scan has read.
+    pub fn scanned_count(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM gmail_scanned", [], |r| r.get(0))?)
     }
 
     /// All items, most confident first.
@@ -1306,6 +1291,74 @@ impl Store {
             by_type,
         })
     }
+}
+
+/// Store sightings that are new, creating their items, and recompute what
+/// they touch. Returns (new sightings, new items).
+fn add_sightings(
+    tx: &rusqlite::Transaction<'_>,
+    sightings: &[NewSighting],
+    ts: &str,
+) -> Result<(u32, u32)> {
+    let mut new = 0u32;
+    let mut new_items = 0u32;
+    let mut touched = BTreeSet::new();
+    let mut new_app = false;
+    for s in sightings {
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sightings WHERE source = 'gmail' AND message_hash = ?1)",
+            [&s.message_hash],
+            |r| r.get(0),
+        )?;
+        if known {
+            continue;
+        }
+        new_items += u32::try_from(tx.execute(
+            "INSERT OR IGNORE INTO accounts
+               (id, site, domain, kind, label, provider, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                s.account_id,
+                s.site,
+                s.domain,
+                s.kind.as_str(),
+                s.label,
+                s.provider,
+                ts
+            ],
+        )?)
+        .unwrap_or(0);
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO sightings
+               (account_id, source, category, seen_on, sender_domain, message_hash)
+             VALUES (?1, 'gmail', ?2, ?3, ?4, ?5)",
+            params![
+                s.account_id,
+                s.category.as_str(),
+                s.seen_on,
+                s.sender_domain,
+                s.message_hash
+            ],
+        )?;
+        if inserted > 0 {
+            new += 1;
+            touched.insert(s.account_id.clone());
+            new_app |= s.kind == AccountType::ThirdPartyApp && s.label.is_some();
+        }
+    }
+    // A new named app may belong to a site found earlier: look at every
+    // site item again. Otherwise only the items this batch touched.
+    if new_app {
+        let mut stmt = tx.prepare("SELECT id FROM accounts WHERE provider IS NULL")?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            touched.insert(id?);
+        }
+    }
+    let apps = connected_apps(tx)?;
+    for id in &touched {
+        refresh_account(tx, id, ts, &apps)?;
+    }
+    Ok((new, new_items))
 }
 
 fn set_meta(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {

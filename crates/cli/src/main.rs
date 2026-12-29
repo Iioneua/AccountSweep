@@ -6,10 +6,12 @@
 //! - `--agent`: one compact line, capped at 2 KB (`next --agent` prints a `next.v1` instruction).
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use accountsweep_core::flow::{self, Instruction, Step};
+use accountsweep_core::gmail_auth::{self, Connection, OAuthClient};
+use accountsweep_core::gmail_scan::{self, Extent};
 use accountsweep_core::hibp;
 use accountsweep_core::ingest::{self, Kind};
 use accountsweep_core::model::{Account, Breach};
@@ -20,10 +22,12 @@ use accountsweep_core::pages;
 use accountsweep_core::recipes;
 use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::report;
+use accountsweep_core::secrets::Keychain;
 use accountsweep_core::store::{self, Store};
 use accountsweep_core::{Error, schemas};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -90,6 +94,17 @@ enum Command {
         /// For a page read that checks revokes: each item (from the step).
         #[arg(long)]
         verify: Vec<String>,
+    },
+    /// Advanced: connect AccountSweep to your Gmail directly, so no email
+    /// passes through an AI agent (see docs/advanced/gmail-oauth.md).
+    Auth {
+        #[command(subcommand)]
+        action: AuthCmd,
+    },
+    /// Advanced: scan your inbox with the tool's own connection.
+    Scan {
+        #[command(subcommand)]
+        source: ScanCmd,
     },
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
@@ -167,7 +182,8 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
-    /// Delete all local AccountSweep data.
+    /// Delete all local AccountSweep data, and the Gmail connection if you
+    /// set one up.
     Purge {
         /// Confirm deletion.
         #[arg(long)]
@@ -183,6 +199,38 @@ enum Command {
     Recipes {
         #[command(subcommand)]
         action: RecipesCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCmd {
+    /// Sign in to Google in your browser. Only headers can be read (sender,
+    /// subject, date), never the text of an email.
+    Gmail {
+        /// The JSON file of your own Google OAuth client (type "Desktop
+        /// app"). Needed the first time only.
+        #[arg(long, value_name = "FILE")]
+        client: Option<PathBuf>,
+    },
+    /// Check whether the connection works.
+    Status,
+    /// Remove the connection, here and at Google. What was found stays.
+    Revoke,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScanCmd {
+    /// Read the sender and subject of your emails, newest first. Stop it at
+    /// any time (Ctrl+C) and run it again to go on; later runs read only new
+    /// mail.
+    Gmail {
+        /// Only emails from this day on (YYYY-MM-DD).
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        /// Only the newest N emails. With --agent, 3000 unless given, in
+        /// runs of 90 seconds.
+        #[arg(long, value_name = "N")]
+        max: Option<u32>,
     },
 }
 
@@ -228,6 +276,16 @@ impl Command {
             Command::Skip { .. } => "skip",
             Command::Mark { .. } => "mark",
             Command::Ingest { .. } => "ingest",
+            Command::Auth {
+                action: AuthCmd::Gmail { .. },
+            } => "auth gmail",
+            Command::Auth {
+                action: AuthCmd::Status,
+            } => "auth status",
+            Command::Auth {
+                action: AuthCmd::Revoke,
+            } => "auth revoke",
+            Command::Scan { .. } => "scan gmail",
             Command::Breaches => "breaches",
             Command::News => "news",
             Command::List { .. } => "list",
@@ -531,6 +589,23 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             }
             Output::same(human, &report)
         }
+        Command::Auth { action } => {
+            let home = home(cli)?;
+            let store = Store::open(&home)?;
+            let secrets = Keychain::new(&home);
+            match action {
+                AuthCmd::Gmail { client } => auth_gmail(&store, &secrets, client.as_deref(), mode),
+                AuthCmd::Status => auth_status(&store, &secrets, mode),
+                AuthCmd::Revoke => auth_revoke(&store, &secrets),
+            }
+        }
+        Command::Scan {
+            source: ScanCmd::Gmail { since, max },
+        } => {
+            let home = home(cli)?;
+            let store = Store::open(&home)?;
+            scan_gmail(&store, &Keychain::new(&home), since.as_deref(), *max, mode)
+        }
         Command::Breaches => {
             let store = open_store(cli)?;
             let report = hibp::check(&store, &Https::new()?, time::OffsetDateTime::now_utc())?;
@@ -755,8 +830,8 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             if *reset {
                 flow::withdraw_consent(&store)?;
             }
-            let value = store.answer(flow::CONSENT_KEY)?;
-            let at = store.answered_at(flow::CONSENT_KEY)?;
+            let c = flow::consent(&store)?;
+            let at = store.answered_at(c.key)?;
             #[derive(Serialize)]
             struct ConsentStatus<'a> {
                 consent: Option<&'a str>,
@@ -764,17 +839,17 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 text: &'a str,
             }
             let status = ConsentStatus {
-                consent: value.as_deref(),
+                consent: c.answer.as_deref(),
                 answered_at: at.as_deref(),
-                text: flow::CONSENT_TEXT,
+                text: c.text,
             };
-            let human = match (value.as_deref(), at.as_deref()) {
+            let human = match (c.answer.as_deref(), at.as_deref()) {
                 (Some(v), Some(t)) => {
-                    format!("Consent: {v} (recorded {t})\n\n{}", flow::CONSENT_TEXT)
+                    format!("Consent: {v} (recorded {t})\n\n{}", c.text)
                 }
                 _ => format!(
                     "Consent: not given. The tool will ask before anything is read.\n\n{}",
-                    flow::CONSENT_TEXT
+                    c.text
                 ),
             };
             Output::same(human, &status)
@@ -786,19 +861,25 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                     "this deletes all local AccountSweep data; run `accountsweep purge --yes` to confirm",
                 ));
             }
-            let deleted = store::purge(&home(cli)?)?;
+            let home = home(cli)?;
+            let warning = forget_gmail(&home)?;
+            let deleted = store::purge(&home)?;
             #[derive(Serialize)]
             struct Purged {
                 deleted: bool,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                warning: Option<String>,
             }
-            Output::same(
-                if deleted {
-                    "All local AccountSweep data was deleted."
-                } else {
-                    "There was no local AccountSweep data to delete."
-                },
-                &Purged { deleted },
-            )
+            let mut human = if deleted {
+                "All local AccountSweep data was deleted."
+            } else {
+                "There was no local AccountSweep data to delete."
+            }
+            .to_string();
+            if let Some(w) = &warning {
+                human.push_str(&format!("\nNote: {w}"));
+            }
+            Output::same(human, &Purged { deleted, warning })
         }
         Command::Schemas {
             action: SchemasCmd::List,
@@ -913,6 +994,247 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             )
         }
     }
+}
+
+/// `purge`: remove the Gmail sign-in first. Returns what the user still has
+/// to do, if anything; a locked keychain doesn't stop the purge.
+fn forget_gmail(home: &Path) -> Result<Option<String>, Error> {
+    let secrets = Keychain::new(home);
+    if !secrets.in_use() {
+        return Ok(None);
+    }
+    match gmail_auth::forget(&secrets, &Https::new()?) {
+        Ok(confirmed) => {
+            secrets.remove_id()?;
+            Ok((!confirmed).then(not_confirmed))
+        }
+        Err(e) => Ok(Some(format!(
+            "the Gmail sign-in could not be deleted: {e}. Unlock the keychain and run `accountsweep purge --yes` again, and remove AccountSweep's access at {}",
+            gmail_auth::CONNECTIONS_URL
+        ))),
+    }
+}
+
+fn not_confirmed() -> String {
+    format!(
+        "the sign-in was deleted from this computer, but Google couldn't be told. Remove AccountSweep's access yourself at {}",
+        gmail_auth::CONNECTIONS_URL
+    )
+}
+
+/// `auth gmail`: sign in with the browser. For the user's own terminal only.
+fn auth_gmail(
+    store: &Store,
+    secrets: &Keychain,
+    client: Option<&Path>,
+    mode: Mode,
+) -> Result<Output, Error> {
+    if mode == Mode::Agent {
+        return Err(Error::coded(
+            ErrorCode::Usage,
+            "the user runs `accountsweep auth gmail` in their own terminal: ask them to",
+        ));
+    }
+    let oauth = match client {
+        Some(file) => {
+            let unreadable = |e: std::io::Error| {
+                Error::coded(
+                    ErrorCode::NotFound,
+                    format!("can't read {}: {e}", file.display()),
+                )
+            };
+            let limit = u64::try_from(gmail_auth::MAX_CLIENT_FILE_BYTES + 1).unwrap_or(u64::MAX);
+            let mut json = Zeroizing::new(Vec::new());
+            std::fs::File::open(file)
+                .and_then(|f| f.take(limit).read_to_end(&mut json))
+                .map_err(unreadable)?;
+            if json.len() > gmail_auth::MAX_CLIENT_FILE_BYTES {
+                return Err(Error::coded(
+                    ErrorCode::InputTooLarge,
+                    "that file is too big to be an OAuth client file",
+                ));
+            }
+            OAuthClient::from_file(&json)?
+        }
+        None => gmail_auth::stored_client(secrets)?.ok_or_else(|| {
+            Error::coded(
+                ErrorCode::Usage,
+                "the first time, give the JSON file of your Google OAuth client: `accountsweep auth gmail --client <file>`. How to create one: https://github.com/Iioneua/AccountSweep/blob/main/docs/advanced/gmail-oauth.md",
+            )
+        })?,
+    };
+    let http = Https::new()?;
+    gmail_auth::sign_in(
+        store,
+        secrets,
+        &http,
+        &oauth,
+        &mut |url| {
+            eprintln!(
+                "Opening Google in your browser. If it doesn't open, copy this address into it:\n\n{url}\n\nWaiting for you to sign in (up to 5 minutes; Ctrl+C to stop)..."
+            );
+            // No browser to open: the address above is enough.
+            let _ = open::that_detached(url);
+            Ok(())
+        },
+        &|| false,
+    )?;
+    #[derive(Serialize)]
+    struct SignedIn {
+        connected: bool,
+    }
+    let mut human = match gmail_scan::mailbox_address(store, secrets, &http, &news::SystemClock) {
+        Ok(address) => format!("Connected to {address}."),
+        Err(e) => format!("Signed in, but the mailbox can't be read yet: {e}."),
+    };
+    human.push_str(" The sign-in is kept in your system keychain.");
+    if client.is_some() {
+        human.push_str(" You can delete the JSON file now.");
+    }
+    human.push_str(
+        "\nRun `accountsweep scan gmail` to scan your inbox, or ask your AI agent to continue the sweep.",
+    );
+    Output::same(human, &SignedIn { connected: true })
+}
+
+/// `auth status`: ask Google whether the sign-in still works.
+fn auth_status(store: &Store, secrets: &Keychain, mode: Mode) -> Result<Output, Error> {
+    #[derive(Serialize)]
+    struct Status {
+        /// `none`, `connected` or `ended`.
+        gmail: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        scanned: bool,
+    }
+    let mut address = None;
+    if gmail_auth::connection(store)? != Connection::None {
+        let http = Https::new()?;
+        let checked = if mode == Mode::Human {
+            gmail_scan::mailbox_address(store, secrets, &http, &news::SystemClock)
+                .map(|a| address = Some(a))
+        } else {
+            gmail_auth::access_token(store, secrets, &http).map(|_| ())
+        };
+        match checked {
+            Err(e) if e.code() != ErrorCode::SignInRequired => return Err(e),
+            _ => {}
+        }
+    }
+    let (gmail, human) = match gmail_auth::connection(store)? {
+        Connection::None => (
+            "none",
+            "Gmail isn't connected. That's only needed if you want no email to pass through your AI agent.".to_string(),
+        ),
+        Connection::Connected => (
+            "connected",
+            format!(
+                "Gmail is connected{}.",
+                address.map(|a| format!(" ({a})")).unwrap_or_default()
+            ),
+        ),
+        Connection::Ended => (
+            "ended",
+            "Your Gmail sign-in has ended. Run `accountsweep auth gmail` to sign in again.".to_string(),
+        ),
+    };
+    Output::same(
+        human,
+        &Status {
+            gmail,
+            since: gmail_auth::connected_at(store)?,
+            scanned: gmail_scan::finished(store)?,
+        },
+    )
+}
+
+/// `auth revoke`: remove the sign-in, keep what was found.
+fn auth_revoke(store: &Store, secrets: &Keychain) -> Result<Output, Error> {
+    let confirmed = gmail_auth::disconnect(store, secrets, &Https::new()?)?;
+    secrets.remove_id()?;
+    #[derive(Serialize)]
+    struct Revoked {
+        connected: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    }
+    let warning = (!confirmed).then(not_confirmed);
+    Output::same(
+        match &warning {
+            Some(w) => format!("Gmail is disconnected. Note: {w}"),
+            None => "Gmail is disconnected, here and at Google. What was found is still stored; `accountsweep purge` deletes it.".to_string(),
+        },
+        &Revoked {
+            connected: false,
+            warning,
+        },
+    )
+}
+
+/// `scan gmail`: read the inbox's headers with the tool's own connection.
+fn scan_gmail(
+    store: &Store,
+    secrets: &Keychain,
+    since: Option<&str>,
+    max: Option<u32>,
+    mode: Mode,
+) -> Result<Output, Error> {
+    let since = since
+        .map(|d| {
+            time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]"))
+                .map_err(|_| Error::coded(ErrorCode::Usage, "--since takes a day as YYYY-MM-DD"))
+        })
+        .transpose()?;
+    let sweep = Extent::sweep();
+    let extent = Extent {
+        since,
+        newest: max.or(sweep.newest.filter(|_| mode == Mode::Agent)),
+        time_limit: sweep.time_limit.filter(|_| mode == Mode::Agent),
+    };
+    let r = gmail_scan::scan(
+        store,
+        secrets,
+        &Https::new()?,
+        &news::SystemClock,
+        extent,
+        &mut |r| {
+            if mode == Mode::Human {
+                eprint!(
+                    "\rRead {} of about {} emails; {} items found.  ",
+                    r.read_total, r.mailbox_total, r.items_total
+                );
+            }
+            true
+        },
+    )?;
+    if mode == Mode::Human && r.read >= 50 {
+        eprintln!();
+    }
+    let mut human = format!(
+        "Read {} emails ({} about an account, {} ignored). {} items in total.",
+        r.read, r.stored, r.ignored, r.items_total
+    );
+    for w in &r.warnings {
+        human.push_str(&format!("\nNote: {w}"));
+    }
+    human.push_str(if r.done {
+        "\nRun `accountsweep breaches` to check them for known breaches, and `accountsweep list` to see them."
+    } else {
+        "\nNot finished: run it again to go on."
+    });
+    #[derive(Serialize)]
+    struct Scanned<'a> {
+        #[serde(flatten)]
+        report: &'a gmail_scan::ScanReport,
+        next: &'a str,
+    }
+    Output::same(
+        human,
+        &Scanned {
+            report: &r,
+            next: "accountsweep next --agent",
+        },
+    )
 }
 
 /// A recipe in a few fields.
@@ -1351,6 +1673,6 @@ Ask your agent to continue the sweep, or run `accountsweep skip browser` to go o
         Step::Run { command, say } => {
             format!("{say}\n\nNext step: run `{}`.", command.join(" "))
         }
-        Step::Done { say } => say.clone(),
+        Step::HumanStep { say } | Step::Done { say } => say.clone(),
     }
 }

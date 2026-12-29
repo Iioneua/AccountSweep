@@ -17,7 +17,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::classify::app_site_name;
 use crate::error::{Error, Result};
-use crate::flow::{self, CONSENT_KEY, ReviewState};
+use crate::flow::{self, ReviewState};
 use crate::ingest::MAX_INPUT_BYTES;
 use crate::model::{Account, AccountType, account_id};
 use crate::output::ErrorCode;
@@ -285,12 +285,7 @@ pub fn ingest_page(
     now: OffsetDateTime,
 ) -> Result<PageReport> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
-        return Err(Error::coded(
-            ErrorCode::ConsentRequired,
-            "the user has not agreed to Basic mode yet; run `accountsweep next --agent` first",
-        ));
-    }
+    flow::ensure_consent(store)?;
     if input.len() > MAX_INPUT_BYTES {
         return Err(Error::coded(
             ErrorCode::InputTooLarge,

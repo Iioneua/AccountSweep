@@ -14,9 +14,14 @@ The agent drives these commands for you, but they also work by hand. `accountswe
 | `accountsweep log` | Shows what was decided and done; `--verify` checks that no entry was changed |
 | `accountsweep recipes list` | Lists the sites it has log-out or revoke steps for |
 | `accountsweep consent` | Shows what you agreed to; `--reset` withdraws it |
-| `accountsweep purge --yes` | Deletes all local data |
+| `accountsweep purge --yes` | Deletes all local data, and the Gmail connection if there is one |
 
-Searching Gmail needs an agent with a Gmail connector. The tool can't sign in to Gmail by itself yet.
+Reading Gmail needs an agent with a Gmail connector, or [your own Gmail connection](advanced/gmail-oauth.md). With that connection you can do all of this without an agent:
+
+| Command | What it does |
+|---|---|
+| `accountsweep auth gmail --client <file>` | Connects your Gmail (`auth status` checks it, `auth revoke` removes it) |
+| `accountsweep scan gmail` | Reads your inbox's headers and finds the accounts; `--since` and `--max` limit it |
 
 ## Options
 

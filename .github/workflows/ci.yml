@@ -48,6 +48,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Real system keychain (Linux runners have none)
+        if: runner.os != 'Linux'
+        run: cargo test -p accountsweep-core --lib --locked real_keychain -- --ignored
 
   msrv:
     name: minimum Rust version (1.89)

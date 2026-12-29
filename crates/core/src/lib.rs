@@ -8,6 +8,8 @@ pub mod audit;
 pub mod classify;
 pub mod error;
 pub mod flow;
+pub mod gmail_auth;
+pub mod gmail_scan;
 pub mod hibp;
 pub mod ingest;
 pub mod model;
@@ -21,6 +23,7 @@ pub mod report;
 pub mod review;
 pub mod rules;
 pub mod schemas;
+pub mod secrets;
 pub mod store;
 
 pub use error::{Error, Result};

@@ -49,6 +49,11 @@ pub enum ErrorCode {
     /// `mark` names an item with no current approval: nothing may be done
     /// to it (approvals last 24 hours).
     NotApproved,
+    /// The tool's own Gmail connection isn't set up, or its sign-in ended:
+    /// the user must sign in (again).
+    SignInRequired,
+    /// The system keychain can't be used, so secrets can't be kept or read.
+    Keychain,
     /// An unexpected internal failure.
     Internal,
 }
@@ -72,6 +77,8 @@ impl ErrorCode {
             ErrorCode::ListChanged => "LIST_CHANGED",
             ErrorCode::AuditLogBroken => "AUDIT_LOG_BROKEN",
             ErrorCode::NotApproved => "NOT_APPROVED",
+            ErrorCode::SignInRequired => "SIGN_IN_REQUIRED",
+            ErrorCode::Keychain => "KEYCHAIN",
             ErrorCode::Internal => "INTERNAL",
         }
     }
@@ -186,6 +193,8 @@ mod tests {
             ErrorCode::ListChanged,
             ErrorCode::AuditLogBroken,
             ErrorCode::NotApproved,
+            ErrorCode::SignInRequired,
+            ErrorCode::Keychain,
             ErrorCode::Internal,
         ];
         for code in all {
