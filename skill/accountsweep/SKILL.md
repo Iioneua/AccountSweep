@@ -10,10 +10,7 @@ The local `accountsweep` tool runs the whole workflow. **You don't plan the swee
 ## 1. Setup
 
 1. Run `accountsweep --version`.
-2. If it isn't installed, install it yourself; don't ask the user to do it:
-   `cargo install --locked --git https://github.com/Iioneua/AccountSweep accountsweep`
-   Run the same command again if the installed tool doesn't know a command used here (an old build).
-   (Prebuilt, checksummed release binaries will replace this once v0.1 is released.)
+2. If it isn't installed, or it doesn't know a command used here (an old version), install the latest release yourself as [references/install.md](references/install.md) says; don't ask the user to do it. Never run a download whose checksum doesn't match.
 
 ## 2. The loop
 
