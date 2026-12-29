@@ -126,6 +126,10 @@ pub struct Account {
     /// (its access is revoked at the provider, the account at the site).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_in_with: Option<String>,
+    /// For a named connected app or device: whether its provider's page
+    /// listed it at the last read of that page (`None`: never read).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_page: Option<bool>,
     /// Confidence 0–100.
     pub confidence: u8,
     /// Earliest evidence date (YYYY-MM-DD).

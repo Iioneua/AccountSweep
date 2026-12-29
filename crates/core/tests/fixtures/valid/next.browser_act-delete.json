@@ -2,10 +2,13 @@
   "schema": "accountsweep.next.v1",
   "phase": "act",
   "do": "browser_act",
-  "item": "itm_09ab",
+  "item": "acc_09ab",
   "site": "Example Shop",
   "action": "delete",
   "url": "https://shop.example/account/delete",
+  "stay_on": [
+    "notes.example"
+  ],
   "steps": [
     "Download your order history first.",
     "Follow the confirmation. The final click is yours."
@@ -27,6 +30,6 @@
   "report_with": [
     "accountsweep",
     "mark",
-    "itm_09ab"
+    "acc_09ab"
   ]
 }

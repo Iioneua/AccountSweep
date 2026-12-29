@@ -1,0 +1,23 @@
+{
+  "schema": "accountsweep.next.v1",
+  "phase": "act",
+  "do": "ask_user",
+  "key": "resume",
+  "say": "Paused on Google Account: the page needs you to sign in. Do that yourself in your browser (I never type passwords or codes), then say continue; or leave it for later.",
+  "input": "choice",
+  "options": [
+    {
+      "value": "continue",
+      "label": "I've done it, continue"
+    },
+    {
+      "value": "later",
+      "label": "Leave it for later"
+    }
+  ],
+  "answer_with": [
+    "accountsweep",
+    "answer",
+    "resume"
+  ]
+}

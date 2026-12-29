@@ -1,0 +1,15 @@
+{
+  "name": "accountsweep",
+  "owner": {
+    "name": "The AccountSweep project",
+    "url": "https://github.com/Iioneua/AccountSweep"
+  },
+  "description": "AccountSweep, published from its own repository.",
+  "plugins": [
+    {
+      "name": "accountsweep",
+      "source": "./",
+      "description": "Find the accounts tied to your email, check them for known breaches, and log out of or revoke the ones you approve. You make every decision."
+    }
+  ]
+}

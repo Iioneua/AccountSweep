@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:accountsweep:schema:report:v1",
   "title": "AccountSweep report",
-  "description": "`accountsweep report --format json`: what was found, the user's plan and next steps. Saved to a file; never printed in --agent mode.",
+  "description": "`accountsweep report --format json`: what was found, the user's plan, what was done and next steps. Saved to a file; never printed in --agent mode.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "generated_at", "version", "disclaimer", "checks", "counts", "plan", "next_steps", "items", "credits"],
@@ -65,7 +65,7 @@
       "additionalProperties": false,
       "required": ["status", "steps"],
       "properties": {
-        "status": { "enum": ["approved", "pending", "nothing_to_change", "not_chosen"] },
+        "status": { "enum": ["approved", "pending", "nothing_to_change", "expired", "not_chosen"] },
         "decided_at": { "$ref": "#/$defs/time" },
         "valid_until": { "$ref": "#/$defs/time" },
         "steps": {
@@ -78,7 +78,8 @@
               "id": { "$ref": "#/$defs/id" },
               "site": { "type": "string", "minLength": 1 },
               "action": { "$ref": "#/$defs/choice" },
-              "text": { "type": "string", "minLength": 1 }
+              "text": { "type": "string", "minLength": 1 },
+              "outcome": { "$ref": "#/$defs/outcome" }
             }
           }
         }
@@ -97,6 +98,23 @@
     "type": { "enum": ["account", "subscription", "third_party_app", "sign_in", "newsletter"] },
     "suggestion": { "enum": ["logout", "revoke", "review", "keep"] },
     "choice": { "enum": ["keep", "logout", "revoke", "delete"] },
+    "outcome": {
+      "description": "What happened to an approved step; absent if nothing was recorded yet.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result", "checked_on_page", "at"],
+      "properties": {
+        "result": { "enum": ["done_verified", "done_user_confirmed", "handed_to_user", "failed", "skipped"] },
+        "reason": {
+          "description": "Why it stopped (with handed_to_user or failed only).",
+          "enum": ["sign_in", "password", "two_factor", "captcha", "payment", "different_account", "unexpected_warning", "wrong_page", "button_missing"]
+        },
+        "checked_on_page": { "type": "boolean", "description": "The result comes from the tool's own check of the page." },
+        "at": { "$ref": "#/$defs/time" }
+      },
+      "if": { "required": ["reason"] },
+      "then": { "properties": { "result": { "enum": ["handed_to_user", "failed"] } } }
+    },
     "item": {
       "type": "object",
       "additionalProperties": false,

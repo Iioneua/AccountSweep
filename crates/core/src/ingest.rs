@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::flow::{self, CONSENT_KEY};
 use crate::model::{AccountType, account_id, sha256_hex};
 use crate::output::ErrorCode;
+use crate::pages::PageKind;
 use crate::rules::{AlertKind, Category, ExtraField, rules};
 use crate::schemas;
 use crate::store::{NewSighting, Store};
@@ -33,18 +34,26 @@ pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub enum Kind {
     /// Gmail headers from the agent's connector.
     GmailHeaders,
+    /// Names read on an account page (`pages::ingest_page`).
+    Page(PageKind),
 }
 
 impl Kind {
     /// Parse a `--kind` value.
     pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "gmail_headers" => Ok(Kind::GmailHeaders),
-            other => Err(Error::coded(
-                ErrorCode::UnknownKind,
-                format!("unknown ingest kind '{other}'. Supported: gmail_headers"),
-            )),
+        if s == "gmail_headers" {
+            return Ok(Kind::GmailHeaders);
         }
+        PageKind::parse(s).map(Kind::Page).ok_or_else(|| {
+            let pages: Vec<&str> = PageKind::ALL.iter().map(|k| k.as_str()).collect();
+            Error::coded(
+                ErrorCode::UnknownKind,
+                format!(
+                    "unknown ingest kind '{s}'. Supported: gmail_headers, {}",
+                    pages.join(", ")
+                ),
+            )
+        })
     }
 }
 
@@ -112,8 +121,9 @@ fn gmail_validator() -> &'static jsonschema::Validator {
     })
 }
 
-/// Ingest stdin text of the given kind. A leading byte-order mark is
-/// ignored: Windows PowerShell 5.1 adds one to text it pipes to a program.
+/// Ingest Gmail headers from stdin text (page kinds go to
+/// `pages::ingest_page`). A leading byte-order mark is ignored: Windows
+/// PowerShell 5.1 adds one to text it pipes to a program.
 pub fn ingest(store: &Store, kind: Kind, input: &str) -> Result<IngestReport> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
@@ -130,6 +140,10 @@ pub fn ingest(store: &Store, kind: Kind, input: &str) -> Result<IngestReport> {
     }
     match kind {
         Kind::GmailHeaders => ingest_gmail(store, input),
+        Kind::Page(page) => Err(Error::coded(
+            ErrorCode::UnknownKind,
+            format!("'{}' is a page: use pages::ingest_page", page.as_str()),
+        )),
     }
 }
 

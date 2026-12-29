@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::audit::{self, Entry, Event, NewEntry, Verification};
 use crate::classify::{match_key, site_match_keys};
 use crate::error::Result;
 use crate::model::{
@@ -24,7 +25,7 @@ use crate::rules::{Category, rules};
 pub const DB_FILE: &str = "accountsweep.db";
 
 /// Current schema version (SQLite `user_version`).
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 9;
 
 const MIGRATION_1: &str = "
 CREATE TABLE answers (
@@ -147,6 +148,78 @@ CREATE TABLE news_mentions (
     seen_on TEXT NOT NULL,
     tier    INTEGER NOT NULL,
     PRIMARY KEY (domain, rank)
+) STRICT;
+";
+
+/// The audit log (`audit` module): append-only, enforced by triggers; only
+/// `purge` removes it, with the whole file. `item` has no foreign key on
+/// purpose: entries outlive the item rows they name.
+const MIGRATION_7: &str = "
+CREATE TABLE audit_log (
+    seq       INTEGER PRIMARY KEY CHECK (seq > 0),
+    at        TEXT NOT NULL,
+    event     TEXT NOT NULL,
+    item      TEXT,
+    action    TEXT,
+    detail    TEXT,
+    prev_hash TEXT NOT NULL,
+    hash      TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+
+CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+";
+
+/// What happened to each approved step (`accountsweep mark`), bound to the
+/// approval it belongs to: a new approval starts with no results. `reason`:
+/// why a step stopped (one of `recipes::REASONS`); `resume = 'later'`: the
+/// user chose not to pick a stopped step up again. (Migrations 8 and 9 never
+/// left the M3 branch, so they were changed in place, D133.)
+const MIGRATION_8: &str = "
+CREATE TABLE action_results (
+    account_id  TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    action      TEXT NOT NULL CHECK (action IN ('logout', 'revoke', 'delete')),
+    result      TEXT NOT NULL CHECK (result IN
+        ('done_verified', 'done_user_confirmed', 'handed_to_user', 'failed', 'skipped')),
+    reason      TEXT CHECK (reason IS NULL OR reason IN
+        ('sign_in', 'password', 'two_factor', 'captcha', 'payment', 'different_account',
+         'unexpected_warning', 'wrong_page', 'button_missing')),
+    resume      TEXT CHECK (resume IS NULL OR resume = 'later'),
+    marked_at   TEXT NOT NULL,
+    PRIMARY KEY (account_id, approved_at),
+    CHECK (reason IS NULL OR result IN ('handed_to_user', 'failed'))
+) STRICT;
+";
+
+/// Account pages the agent read in the browser (`pages`): each read (for
+/// discovery, or to check revokes), the items its page listed, and the
+/// approved steps a read checked (at most one check per approval).
+const MIGRATION_9: &str = "
+CREATE TABLE page_reads (
+    id       INTEGER PRIMARY KEY,
+    kind     TEXT NOT NULL CHECK (kind IN
+        ('google_connections', 'google_devices', 'microsoft_apps', 'microsoft_devices')),
+    status   TEXT NOT NULL CHECK (status IN
+        ('read', 'sign_in', 'different_account', 'unavailable')),
+    purpose  TEXT NOT NULL CHECK (purpose IN ('discover', 'check')),
+    read_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE page_checks (
+    read_id     INTEGER NOT NULL REFERENCES page_reads(id) ON DELETE CASCADE,
+    account_id  TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, approved_at)
+) STRICT;
+
+CREATE TABLE page_items (
+    read_id    INTEGER NOT NULL REFERENCES page_reads(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    PRIMARY KEY (read_id, account_id)
 ) STRICT;
 ";
 
@@ -275,6 +348,60 @@ pub struct NewSighting {
     pub message_hash: String,
 }
 
+/// What was recorded for one approved step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepResult {
+    /// One of `recipes::RESULTS`.
+    pub result: String,
+    /// Why it stopped (one of `recipes::REASONS`), if it did.
+    pub reason: Option<String>,
+    /// The user chose to leave a stopped step for later.
+    pub later: bool,
+    /// When (RFC 3339).
+    pub marked_at: String,
+}
+
+/// One item a page listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewPageItem {
+    /// An item AccountSweep already has.
+    Known(String),
+    /// A new connected app or device.
+    New {
+        /// Its id.
+        id: String,
+        /// Display name.
+        site: String,
+        /// The app or device name, cleaned.
+        label: String,
+        /// The provider's domain.
+        domain: &'static str,
+    },
+}
+
+/// One read of an account page, to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPageRead<'a> {
+    /// The page (`pages::PageKind` string form).
+    pub kind: &'a str,
+    /// `read`, `sign_in`, `different_account` or `unavailable`.
+    pub status: &'a str,
+    /// What it listed (empty unless read).
+    pub items: Vec<NewPageItem>,
+    /// For a check after revokes: each step checked (item, approval time)
+    /// and its result now (logged; stored when the page was read).
+    pub checks: Vec<(&'a str, &'a str, &'a str)>,
+    /// When (RFC 3339).
+    pub read_at: &'a str,
+}
+
+/// What storing a page read did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageStored {
+    /// Items the read created.
+    pub new_items: u32,
+}
+
 /// Item counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Summary {
@@ -314,6 +441,9 @@ impl Store {
             (4, MIGRATION_4),
             (5, MIGRATION_5),
             (6, MIGRATION_6),
+            (7, MIGRATION_7),
+            (8, MIGRATION_8),
+            (9, MIGRATION_9),
         ] {
             if version < target {
                 let tx = self.conn.unchecked_transaction()?;
@@ -322,7 +452,7 @@ impl Store {
                 tx.commit()?;
             }
         }
-        debug_assert_eq!(SCHEMA_VERSION, 6, "add the new migration above");
+        debug_assert_eq!(SCHEMA_VERSION, 9, "add the new migration above");
         Ok(())
     }
 
@@ -638,6 +768,9 @@ impl Store {
         {
             a.news = self.news_of(domain)?;
         }
+        if let Some(kind) = crate::pages::PageKind::of(&a) {
+            a.on_page = self.listed_on(kind.as_str(), &a.id)?;
+        }
         Ok(a)
     }
 
@@ -679,9 +812,26 @@ impl Store {
     }
 
     /// The user said yes to the read-back: the pending selection replaces
-    /// any earlier approvals. Returns how many items were approved.
+    /// any earlier approvals, and each approved item goes into the audit log
+    /// in the same transaction. Returns how many items were approved.
     pub fn approve_pending(&self, now: &str) -> Result<u32> {
         let tx = self.conn.unchecked_transaction()?;
+        let pending: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, action FROM approvals WHERE status = 'pending' ORDER BY position",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let entries: Vec<NewEntry<'_>> = pending
+            .iter()
+            .map(|(id, action)| NewEntry {
+                item: Some(id),
+                action: Some(action),
+                ..NewEntry::event(Event::PlanApproved)
+            })
+            .collect();
+        audit::append(&tx, now, &entries)?;
         tx.execute("DELETE FROM approvals WHERE status = 'approved'", [])?;
         let n = tx.execute(
             "UPDATE approvals SET status = 'approved', approved_at = ?1 WHERE status = 'pending'",
@@ -689,6 +839,309 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Record what happened to one approved step (replacing an earlier
+    /// result for the same approval), and log it in the same transaction
+    /// (detail `result` or `result:reason`).
+    pub fn record_result(
+        &self,
+        account_id: &str,
+        action: &str,
+        approved_at: &str,
+        result: &str,
+        reason: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO action_results (account_id, approved_at, action, result, reason, marked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, approved_at) DO UPDATE SET
+                 action = excluded.action, result = excluded.result, reason = excluded.reason,
+                 resume = NULL, marked_at = excluded.marked_at",
+            params![account_id, approved_at, action, result, reason, now],
+        )?;
+        let detail = match reason {
+            Some(r) => format!("{result}:{r}"),
+            None => result.to_string(),
+        };
+        audit::append(
+            &tx,
+            now,
+            &[NewEntry {
+                item: Some(account_id),
+                action: Some(action),
+                detail: Some(&detail),
+                ..NewEntry::event(Event::ResultMarked)
+            }],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What was recorded for one approved step, with why it stopped.
+    pub fn step_result(&self, account_id: &str, approved_at: &str) -> Result<Option<StepResult>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT result, reason, resume, marked_at FROM action_results
+                 WHERE account_id = ?1 AND approved_at = ?2",
+                params![account_id, approved_at],
+                |r| {
+                    Ok(StepResult {
+                        result: r.get(0)?,
+                        reason: r.get(1)?,
+                        later: r.get::<_, Option<String>>(2)?.is_some(),
+                        marked_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The user's answer to picking stopped steps up again: `continue`
+    /// forgets their results (each card comes back), `later` keeps them.
+    /// Logged per step, in one transaction.
+    pub fn resume_steps(
+        &self,
+        steps: &[(&str, &str, &str)],
+        answer: &str,
+        now: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut entries = Vec::with_capacity(steps.len());
+        for &(account_id, approved_at, action) in steps {
+            if answer == "continue" {
+                tx.execute(
+                    "DELETE FROM action_results WHERE account_id = ?1 AND approved_at = ?2",
+                    params![account_id, approved_at],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE action_results SET resume = 'later' WHERE account_id = ?1 AND approved_at = ?2",
+                    params![account_id, approved_at],
+                )?;
+            }
+            entries.push(NewEntry {
+                item: Some(account_id),
+                action: Some(action),
+                detail: Some(answer),
+                ..NewEntry::event(Event::StepResumed)
+            });
+        }
+        audit::append(&tx, now, &entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The result recorded for one approved step: (result, when).
+    pub fn result_of(
+        &self,
+        account_id: &str,
+        approved_at: &str,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT result, marked_at FROM action_results
+                 WHERE account_id = ?1 AND approved_at = ?2",
+                params![account_id, approved_at],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Store one read of an account page in a single transaction: new items,
+    /// the read and what it listed. A check after a revoke also stores the
+    /// step's new result, and logs the check (`unchecked` when the page
+    /// couldn't be read).
+    pub fn record_page_read(&self, read: &NewPageRead<'_>) -> Result<PageStored> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut new_items = 0u32;
+        let mut ids = Vec::with_capacity(read.items.len());
+        for item in &read.items {
+            match item {
+                NewPageItem::Known(id) => ids.push(id.clone()),
+                NewPageItem::New {
+                    id,
+                    site,
+                    label,
+                    domain,
+                } => {
+                    let provider = if *domain == "google.com" {
+                        "google"
+                    } else {
+                        "microsoft"
+                    };
+                    let kind = if read.kind.ends_with("_devices") {
+                        AccountType::SignIn
+                    } else {
+                        AccountType::ThirdPartyApp
+                    };
+                    new_items += u32::try_from(tx.execute(
+                        "INSERT OR IGNORE INTO accounts
+                           (id, site, domain, kind, label, provider, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                        params![
+                            id,
+                            site,
+                            domain,
+                            kind.as_str(),
+                            label,
+                            provider,
+                            read.read_at
+                        ],
+                    )?)
+                    .unwrap_or(0);
+                    ids.push(id.clone());
+                }
+            }
+        }
+        let purpose = if read.checks.is_empty() {
+            "discover"
+        } else {
+            "check"
+        };
+        tx.execute(
+            "INSERT INTO page_reads (kind, status, purpose, read_at) VALUES (?1, ?2, ?3, ?4)",
+            params![read.kind, read.status, purpose, read.read_at],
+        )?;
+        let read_id = tx.last_insert_rowid();
+        for id in &ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_items (read_id, account_id) VALUES (?1, ?2)",
+                params![read_id, id],
+            )?;
+        }
+        if new_items > 0 {
+            // A new named app may belong to a site found earlier.
+            let mut touched: BTreeSet<String> = ids.iter().cloned().collect();
+            let mut stmt = tx.prepare("SELECT id FROM accounts WHERE provider IS NULL")?;
+            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                touched.insert(id?);
+            }
+            drop(stmt);
+            let apps = connected_apps(&tx)?;
+            for id in &touched {
+                refresh_account(&tx, id, read.read_at, &apps)?;
+            }
+        }
+        for &(item, approved_at, verdict) in &read.checks {
+            tx.execute(
+                "INSERT INTO page_checks (read_id, account_id, approved_at) VALUES (?1, ?2, ?3)",
+                params![read_id, item, approved_at],
+            )?;
+            let action: Option<String> = tx
+                .query_row(
+                    "SELECT action FROM action_results WHERE account_id = ?1 AND approved_at = ?2",
+                    params![item, approved_at],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if read.status == "read" {
+                tx.execute(
+                    "UPDATE action_results SET result = ?3, reason = NULL, marked_at = ?4
+                     WHERE account_id = ?1 AND approved_at = ?2",
+                    params![item, approved_at, verdict, read.read_at],
+                )?;
+            }
+            audit::append(
+                &tx,
+                read.read_at,
+                &[NewEntry {
+                    item: Some(item),
+                    action: action.as_deref(),
+                    detail: Some(if read.status == "read" {
+                        verdict
+                    } else {
+                        "unchecked"
+                    }),
+                    ..NewEntry::event(Event::ResultVerified)
+                }],
+            )?;
+        }
+        tx.commit()?;
+        Ok(PageStored { new_items })
+    }
+
+    /// Pages read for discovery (not to check a revoke), whatever came of it.
+    pub fn pages_read(&self) -> Result<BTreeSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT kind FROM page_reads WHERE purpose = 'discover'")?;
+        let kinds = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        Ok(kinds)
+    }
+
+    /// Named items of a provider and kind: (id, label), oldest first.
+    pub fn page_candidates(
+        &self,
+        provider: &str,
+        kind: AccountType,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label FROM accounts
+             WHERE provider = ?1 AND kind = ?2 AND label IS NOT NULL ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![provider, kind.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether a page read already checked the step approved at
+    /// `approved_at` on `account_id`.
+    pub fn page_checked(&self, account_id: &str, approved_at: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM page_checks WHERE account_id = ?1 AND approved_at = ?2)",
+            params![account_id, approved_at],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the last successful read of `kind` listed `account_id`
+    /// (`None`: the page was never read).
+    fn listed_on(&self, kind: &str, account_id: &str) -> Result<Option<bool>> {
+        let latest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM page_reads WHERE kind = ?1 AND status = 'read'
+                 ORDER BY id DESC LIMIT 1",
+                [kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(read_id) = latest else {
+            return Ok(None);
+        };
+        Ok(Some(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM page_items WHERE read_id = ?1 AND account_id = ?2)",
+            params![read_id, account_id],
+            |r| r.get(0),
+        )?))
+    }
+
+    /// Append entries to the audit log, at the current time.
+    pub fn log(&self, entries: &[NewEntry<'_>]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        audit::append(&tx, &now(), entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every audit-log entry, oldest first.
+    pub fn audit_entries(&self) -> Result<Vec<Entry>> {
+        audit::entries(&self.conn)
+    }
+
+    /// Walk the audit log's hash chain.
+    pub fn verify_audit_log(&self) -> Result<Verification> {
+        audit::verify(&self.conn)
     }
 
     /// Forget choices: the pending selection only, or everything.
@@ -883,6 +1336,7 @@ fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         recommendation: None,
         status: r.get(9)?,
         signed_in_with: r.get(10)?,
+        on_page: None,
     })
 }
 

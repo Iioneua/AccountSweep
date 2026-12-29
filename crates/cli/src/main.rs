@@ -16,6 +16,8 @@ use accountsweep_core::model::{Account, Breach};
 use accountsweep_core::net::Https;
 use accountsweep_core::news;
 use accountsweep_core::output::{AGENT_OUTPUT_LIMIT, Envelope, ErrorCode};
+use accountsweep_core::pages;
+use accountsweep_core::recipes;
 use accountsweep_core::recommend::{self, Action, Advice};
 use accountsweep_core::report;
 use accountsweep_core::store::{self, Store};
@@ -58,17 +60,36 @@ enum Command {
         /// The answer, e.g. `yes`, or `gmail` for sources.
         value: String,
     },
-    /// Skip a step: `gmail` (no Gmail connector) or `breaches` (the breach
-    /// catalog can't be downloaded).
+    /// Skip a step: `gmail` (no Gmail connector), `breaches` (the breach
+    /// catalog can't be downloaded) or `browser` (the agent has no browser
+    /// tools: you do each approved step yourself, guided).
     Skip {
-        /// Step to skip: `gmail` or `breaches`.
+        /// Step to skip: `gmail`, `breaches` or `browser`.
         source: String,
+    },
+    /// Record what happened to an approved step: `done_user_confirmed`,
+    /// `handed_to_user`, `failed` or `skipped` (`done_verified` is the
+    /// tool's own, after checking the page).
+    Mark {
+        /// Item id (from the step).
+        item: String,
+        /// What happened.
+        result: String,
+        /// Why the step stopped (with handed_to_user or failed), e.g.
+        /// `sign_in`, `two_factor`, `button_missing`.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Read data the agent collected (JSON on stdin).
     Ingest {
-        /// What the input is: `gmail_headers`.
+        /// What the input is: `gmail_headers`, or an account page
+        /// (`google_connections`, `google_devices`, `microsoft_apps`,
+        /// `microsoft_devices`).
         #[arg(long)]
         kind: String,
+        /// For a page read that checks revokes: each item (from the step).
+        #[arg(long)]
+        verify: Vec<String>,
     },
     /// Check what was found against Have I Been Pwned's public list of
     /// breaches (downloaded at most once a day; nothing about you is sent).
@@ -129,6 +150,17 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+    /// Show the audit log: what you decided and what was done. Entries
+    /// can't be changed, and each one is chained to the one before it by a
+    /// hash, so `--verify` can tell whether anything was altered.
+    Log {
+        /// Check the whole chain instead of listing entries.
+        #[arg(long)]
+        verify: bool,
+        /// Show at most this many of the newest entries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Show your Basic-mode consent, or reset it.
     Consent {
         /// Forget your answer; the tool will ask again before anything is read.
@@ -145,6 +177,28 @@ enum Command {
     Schemas {
         #[command(subcommand)]
         action: SchemasCmd,
+    },
+    /// The site recipes: where each site's security page is and what to do
+    /// there.
+    Recipes {
+        #[command(subcommand)]
+        action: RecipesCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecipesCmd {
+    /// List the recipes built into this version.
+    List,
+    /// Show one recipe in full.
+    Show {
+        /// Recipe id, e.g. `dropbox`.
+        id: String,
+    },
+    /// Check a recipe file you wrote (its file name is its id).
+    Validate {
+        /// Path to the `.toml` file.
+        file: PathBuf,
     },
 }
 
@@ -172,6 +226,7 @@ impl Command {
             Command::Next => "next",
             Command::Answer { .. } => "answer",
             Command::Skip { .. } => "skip",
+            Command::Mark { .. } => "mark",
             Command::Ingest { .. } => "ingest",
             Command::Breaches => "breaches",
             Command::News => "news",
@@ -180,6 +235,7 @@ impl Command {
             Command::Explain { .. } => "explain",
             Command::Approve { .. } => "approve",
             Command::Report { .. } => "report",
+            Command::Log { .. } => "log",
             Command::Consent { .. } => "consent",
             Command::Purge { .. } => "purge",
             Command::Schemas {
@@ -188,6 +244,15 @@ impl Command {
             Command::Schemas {
                 action: SchemasCmd::Show { .. },
             } => "schemas show",
+            Command::Recipes {
+                action: RecipesCmd::List,
+            } => "recipes list",
+            Command::Recipes {
+                action: RecipesCmd::Show { .. },
+            } => "recipes show",
+            Command::Recipes {
+                action: RecipesCmd::Validate { .. },
+            } => "recipes validate",
         }
     }
 }
@@ -370,24 +435,101 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 },
             )
         }
-        Command::Ingest { kind } => {
-            let kind = Kind::parse(kind)?;
+        Command::Mark {
+            item,
+            result,
+            reason,
+        } => {
+            let store = open_store(cli)?;
+            let marked = flow::mark(
+                &store,
+                item,
+                result,
+                reason.as_deref(),
+                time::OffsetDateTime::now_utc(),
+            )?;
+            #[derive(Serialize)]
+            struct MarkedOut<'a> {
+                #[serde(flatten)]
+                marked: &'a flow::Marked,
+                next: &'a str,
+            }
+            let mut human = format!(
+                "Recorded: {} → {}{}. Run `accountsweep next` to continue.",
+                marked.item,
+                marked.result,
+                marked
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            );
+            if let Some(note) = marked.note {
+                human.push_str(&format!("\nNote: {note}"));
+            }
+            Output::same(
+                human,
+                &MarkedOut {
+                    marked: &marked,
+                    next: "accountsweep next --agent",
+                },
+            )
+        }
+        Command::Ingest { kind, verify } => {
+            let page = match Kind::parse(kind)? {
+                Kind::Page(page) => page,
+                Kind::GmailHeaders if !verify.is_empty() => {
+                    return Err(Error::coded(
+                        ErrorCode::InvalidAnswer,
+                        "--verify goes only with an account page kind",
+                    ));
+                }
+                gmail => {
+                    let store = open_store(cli)?;
+                    let input = read_stdin_limited()?;
+                    let report = ingest::ingest(&store, gmail, &input)?;
+                    return Output::same(
+                        format!(
+                            "Stored {} new of {} received (ignored: {} personal, {} unreadable, {} alerts without subject). {} items in total; {} searches left.",
+                            report.stored,
+                            report.received,
+                            report.ignored_personal,
+                            report.ignored_unparsed,
+                            report.ignored_no_subject,
+                            report.items_total,
+                            report.queries_left
+                        ),
+                        &report,
+                    );
+                }
+            };
             let store = open_store(cli)?;
             let input = read_stdin_limited()?;
-            let report = ingest::ingest(&store, kind, &input)?;
-            Output::same(
-                format!(
-                    "Stored {} new of {} received (ignored: {} personal, {} unreadable, {} alerts without subject). {} items in total; {} searches left.",
-                    report.stored,
-                    report.received,
-                    report.ignored_personal,
-                    report.ignored_unparsed,
-                    report.ignored_no_subject,
-                    report.items_total,
-                    report.queries_left
-                ),
-                &report,
-            )
+            let report = pages::ingest_page(
+                &store,
+                page,
+                &input,
+                verify,
+                time::OffsetDateTime::now_utc(),
+            )?;
+            let mut human = format!(
+                "Page {}: {}; {} listed, {} new.",
+                page.as_str(),
+                report.status.as_str(),
+                report.listed,
+                report.new_items
+            );
+            for say in report
+                .say
+                .iter()
+                .chain(report.verified.iter().map(|v| &v.say))
+            {
+                human.push_str(&format!(
+                    "
+{say}"
+                ));
+            }
+            Output::same(human, &report)
         }
         Command::Breaches => {
             let store = open_store(cli)?;
@@ -584,10 +726,34 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
             };
             Output::same(human, &saved)
         }
+        Command::Log { verify, limit } => {
+            let store = open_store(cli)?;
+            if *verify {
+                let v = store.verify_audit_log()?;
+                if !v.intact {
+                    return Err(Error::coded(
+                        ErrorCode::AuditLogBroken,
+                        format!(
+                            "the audit log failed its check: {}",
+                            v.problem.as_deref().unwrap_or("unknown problem")
+                        ),
+                    ));
+                }
+                return Output::same(
+                    format!(
+                        "The audit log is intact: {} entr{}, every hash checks out.",
+                        v.entries,
+                        if v.entries == 1 { "y" } else { "ies" }
+                    ),
+                    &v,
+                );
+            }
+            log_output(&store, *limit, mode)
+        }
         Command::Consent { reset } => {
             let store = open_store(cli)?;
             if *reset {
-                store.remove_answer(flow::CONSENT_KEY)?;
+                flow::withdraw_consent(&store)?;
             }
             let value = store.answer(flow::CONSENT_KEY)?;
             let at = store.answered_at(flow::CONSENT_KEY)?;
@@ -672,7 +838,170 @@ fn run(cli: &Cli, mode: Mode) -> Result<Output, Error> {
                 .map_err(|e| Error::coded(ErrorCode::Internal, e.to_string()))?;
             Output::same(schema.json, &doc)
         }
+        Command::Recipes {
+            action: RecipesCmd::List,
+        } => {
+            let all = recipes::recipes();
+            let summaries: Vec<RecipeSummary<'_>> = all.iter().map(RecipeSummary::of).collect();
+            let human = all
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{:<20} {:<42} {:<9} {}",
+                        r.id,
+                        r.name,
+                        status_label(r.status),
+                        r.actions.keys().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Output::same(human, &summaries)
+        }
+        Command::Recipes {
+            action: RecipesCmd::Show { id },
+        } => {
+            let r = recipes::get(id).ok_or_else(|| {
+                let known: Vec<&str> = recipes::recipes().iter().map(|r| r.id.as_str()).collect();
+                Error::coded(
+                    ErrorCode::NotFound,
+                    format!("no recipe '{id}'. Known: {}", known.join(", ")),
+                )
+            })?;
+            Ok(Output {
+                human: human_recipe(r),
+                json: to_value(r)?,
+                agent: to_value(&RecipeSummary::of(r))?,
+            })
+        }
+        Command::Recipes {
+            action: RecipesCmd::Validate { file },
+        } => {
+            let id = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let bytes = std::fs::read(file).map_err(|e| {
+                Error::coded(
+                    ErrorCode::NotFound,
+                    format!("can't read {}: {e}", file.display()),
+                )
+            })?;
+            if bytes.len() > recipes::MAX_RECIPE_BYTES {
+                return Err(Error::coded(
+                    ErrorCode::InputTooLarge,
+                    format!(
+                        "a recipe file is at most {} KB",
+                        recipes::MAX_RECIPE_BYTES / 1024
+                    ),
+                ));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Error::coded(ErrorCode::SchemaViolation, "not UTF-8 text"))?;
+            let r = recipes::parse(&id, &text)
+                .map_err(|e| Error::coded(ErrorCode::SchemaViolation, e))?;
+            Output::same(
+                format!(
+                    "{}.toml is a valid recipe: {} ({}), actions: {}.",
+                    r.id,
+                    r.name,
+                    status_label(r.status),
+                    r.actions.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+                &RecipeSummary::of(&r),
+            )
+        }
     }
+}
+
+/// A recipe in a few fields.
+#[derive(Serialize)]
+struct RecipeSummary<'a> {
+    id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a str>,
+    status: recipes::Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_verified: Option<&'a str>,
+    actions: Vec<&'a str>,
+}
+
+impl<'a> RecipeSummary<'a> {
+    fn of(r: &'a recipes::Recipe) -> Self {
+        RecipeSummary {
+            id: &r.id,
+            name: &r.name,
+            site: r.site.as_deref(),
+            status: r.status,
+            last_verified: r.last_verified.as_deref(),
+            actions: r.actions.keys().map(String::as_str).collect(),
+        }
+    }
+}
+
+fn status_label(status: recipes::Status) -> &'static str {
+    match status {
+        recipes::Status::Draft => "draft",
+        recipes::Status::Verified => "verified",
+    }
+}
+
+fn human_recipe(r: &recipes::Recipe) -> String {
+    let mut s = format!("{} ({})\n", r.name, r.id);
+    s.push_str(&match (&r.status, &r.last_verified) {
+        (recipes::Status::Verified, Some(d)) => format!("  verified on a real account on {d}\n"),
+        _ => "  draft: not yet followed on a real account\n".to_string(),
+    });
+    if let Some(site) = &r.site {
+        s.push_str(&format!("  site        {site}\n"));
+    }
+    if !r.also_on.is_empty() {
+        s.push_str(&format!("  also on     {}\n", r.also_on.join(", ")));
+    }
+    let serves: Vec<&str> = r
+        .serves
+        .iter()
+        .map(|v| match v {
+            recipes::Serves::Site => "the site's own account",
+            recipes::Serves::ConnectedApps => "connected apps",
+            recipes::Serves::Devices => "signed-in devices",
+        })
+        .collect();
+    s.push_str(&format!("  for         {}\n", serves.join(", ")));
+    s.push_str(&format!(
+        "  clicks      {}\n",
+        if r.agent_clicks {
+            "the agent (never the final delete)"
+        } else {
+            "you, guided by the agent"
+        }
+    ));
+    for (name, a) in &r.actions {
+        s.push_str(&format!(
+            "\n{name}: {}\n",
+            a.url.as_deref().unwrap_or("(the item's site)")
+        ));
+        if !a.expect.is_empty() {
+            let shown: Vec<String> = a.expect.iter().map(|e| format!("\"{e}\"")).collect();
+            s.push_str(&format!("  page shows  {}\n", shown.join(" or ")));
+        }
+        for (i, step) in a.steps.iter().enumerate() {
+            s.push_str(&format!("  {}. {step}\n", i + 1));
+        }
+        if !a.steps_any.is_empty() {
+            s.push_str("  when the alert named no app or device:\n");
+            for (i, step) in a.steps_any.iter().enumerate() {
+                s.push_str(&format!("  {}. {step}\n", i + 1));
+            }
+        }
+        s.push_str(&format!("  success: {}\n", a.success));
+        if let Some(f) = &a.fallback {
+            s.push_str(&format!("  otherwise: {f}\n"));
+        }
+    }
+    s
 }
 
 /// All items, each with its recommendation.
@@ -814,6 +1143,71 @@ fn list_output(
     })
 }
 
+/// The newest `limit` audit-log entries, oldest of them first. Agent output
+/// shrinks to fit the size cap.
+fn log_output(store: &Store, limit: usize, mode: Mode) -> Result<Output, Error> {
+    let all = store.audit_entries()?;
+    let total = all.len();
+    let newest = &all[total - limit.min(total)..];
+
+    #[derive(Serialize)]
+    struct LogPage<'a> {
+        entries: usize,
+        shown: usize,
+        items: &'a [accountsweep_core::audit::Entry],
+    }
+    let mut start = 0;
+    let agent = loop {
+        let page = &newest[start..];
+        let value = to_value(&LogPage {
+            entries: total,
+            shown: page.len(),
+            items: page,
+        })?;
+        let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(0);
+        if mode != Mode::Agent || size + 200 <= AGENT_OUTPUT_LIMIT || page.len() <= 1 {
+            break value;
+        }
+        start += 1;
+    };
+
+    let mut human = String::new();
+    if total == 0 {
+        human.push_str("The audit log is empty: nothing has been decided or done yet.");
+    } else {
+        if newest.len() < total {
+            human.push_str(&format!(
+                "The newest {} of {total} entries (use --limit for more):\n",
+                newest.len()
+            ));
+        }
+        for e in newest {
+            let mut line = format!("#{:<4} {}  {:<18}", e.seq, e.at, e.event);
+            if let Some(item) = &e.item {
+                match store.account(item)? {
+                    Some(a) => line.push_str(&format!("  {} ({item})", a.site)),
+                    None => line.push_str(&format!("  {item}")),
+                }
+            }
+            for extra in [&e.action, &e.detail].into_iter().flatten() {
+                line.push_str(&format!("  {extra}"));
+            }
+            human.push_str(line.trim_end());
+            human.push('\n');
+        }
+        human.push_str("Run `accountsweep log --verify` to check that nothing was altered.");
+    }
+    Ok(Output {
+        human,
+        json: to_value(&LogPage {
+            entries: total,
+            shown: newest.len(),
+            items: newest,
+        })?,
+        agent,
+    })
+}
+
 /// "with Google (see the connected app of the same name)".
 fn sign_in_note(provider: &str) -> &'static str {
     match provider {
@@ -903,22 +1297,53 @@ fn human_instruction(i: &Instruction) -> String {
             answer_with.join(" ")
         ),
         Step::AskUser {
-            key,
             input,
             options,
             say,
+            answer_with,
             ..
         } => {
             let hint = match input {
                 flow::InputKind::YesNo => "yes|no".to_string(),
+                flow::InputKind::Choice => options
+                    .iter()
+                    .map(|o| o.value)
+                    .collect::<Vec<_>>()
+                    .join("|"),
                 _ => options
                     .iter()
                     .map(|o| o.value)
                     .collect::<Vec<_>>()
                     .join(","),
             };
-            format!("{say}\n\nAnswer with: accountsweep answer {key} <{hint}>")
+            format!("{say}\n\nAnswer with: {} <{hint}>", answer_with.join(" "))
         }
+        Step::BrowserAct { card, say } => {
+            let steps: Vec<String> = card
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("  {}. {s}", i + 1))
+                .collect();
+            format!(
+                "{say}\n\nYour AI agent opens {} in your browser{}:\n{}\nIt worked if: {}\nThen: {} {}<{}>",
+                card.url,
+                if card.agent_clicks {
+                    " and does this"
+                } else {
+                    ", and you do this"
+                },
+                steps.join("\n"),
+                card.success,
+                card.report_with.join(" "),
+                if card.items.is_empty() { "" } else { "<item> " },
+                card.results.join("|")
+            )
+        }
+        Step::BrowserRead { url, .. } => format!(
+            "Next step: your AI agent reads the names listed on {url} in your browser and passes them to `accountsweep ingest`.
+Ask your agent to continue the sweep, or run `accountsweep skip browser` to go on without your browser."
+        ),
         Step::ConnectorRead { queries, .. } => format!(
             "Next step: your AI agent searches your Gmail with its connector ({} searches) and passes the results to `accountsweep ingest`.\nAsk your agent to continue the sweep, or run `accountsweep skip gmail` to skip Gmail.",
             queries.len()

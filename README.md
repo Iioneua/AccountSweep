@@ -2,7 +2,7 @@
 
 > Find the accounts tied to your email, check whether those sites were hit by public data breaches, then **choose** what to log out of or revoke. Your AI agent does the legwork; you make every decision.
 
-**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches, suggests what to do, lets you choose in chat with a read-back, and saves a report on your computer. Acting on your choices (log-outs, revokes in your browser) comes next, in M3. The design is in [SPEC.md](SPEC.md).
+**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches, suggests what to do, lets you choose in chat with a read-back, does the approved log-outs and revokes in your Chrome (or guides you through them), and saves a report on your computer. The browser steps are built and tested on made-up data, but **not yet tried on real sites**: watch them closely. The design is in [SPEC.md](SPEC.md).
 
 ---
 
@@ -25,11 +25,17 @@ The tool leads the workflow and tells the agent one step at a time what to do. S
 
 ## Basic use (default): nothing to set up
 
-You need an agent with a **Gmail connector** and a **browser connector**, for example Claude Code with Claude in Chrome. Then install the skill and ask:
+You need an agent with a **Gmail connector** and a **browser connector**, for example Claude Code with Claude in Chrome. In Claude Code, install the plugin:
+
+```
+/plugin install accountsweep --marketplace Iioneua/AccountSweep
+```
+
+Then ask:
 
 > "Check which accounts use my email and whether any were breached."
 
-The agent installs the tool, checks the release checksum, and walks you through it:
+The agent installs the tool (for now with `cargo install`, which needs [Rust](https://rustup.rs); checksummed downloads come with v0.1) and walks you through it:
 
 1. It searches your Gmail for sign-up, receipt, password-reset and security-alert emails, account notices (new sign-ins, terms updates), notifications and newsletters. It uses a fixed set of searches defined by the tool and reads only sender, subject and date.
 2. It reads your Google and Microsoft "connected apps" and "devices" pages in your browser, if you agree.
@@ -39,7 +45,7 @@ The agent installs the tool, checks the release checksum, and walks you through 
 6. The agent does each approved item in a browser window you can watch. It stops and hands over at any sign-in, 2FA, CAPTCHA, payment page, or final "delete account" click.
 7. You get a report, saved as a web page on your computer: what was found, your plan, what was done (and verified), what failed, and what's left for you (e.g. change your password at a breached site).
 
-**Today** steps 1, 3, 4, 5 and the report work. Reading your account pages and acting in your browser (steps 2 and 6) come with M3; until then you carry out your plan yourself, and the report lists it.
+No browser connector? Step 2 is skipped, and in step 6 the agent tells you what to do on each site and you do it.
 
 No API keys, no OAuth setup, no terminal needed.
 
@@ -81,29 +87,31 @@ accountsweep list                  # everything found, with the suggested action
 accountsweep show <id>             # one account in detail
 accountsweep explain <id>          # why AccountSweep suggests what it does
 accountsweep report                # save a report as a web page on this computer
+accountsweep log                   # the audit log: what you decided and what was done
+accountsweep log --verify          # check that no entry was changed or removed
 accountsweep purge --yes           # delete all local data
 ```
 
-Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`) and `review`, the terminal review (Advanced, M5), and `log --verify`, the audit log with tamper check (M3). The full command list is in [SPEC.md §7](SPEC.md).
+Planned: `list` filters (`--breached --data-class Passwords --sort breach_date`) and `review`, the terminal review (Advanced, M5). The full command list is in [SPEC.md §7](SPEC.md).
 
 ## Site recipes
 
 Each site has a small TOML file that describes where its security page is, what to click, and what success looks like. You can add a site without writing Rust.
 
 ```toml
-site = "dropbox.com"
 name = "Dropbox"
-last_verified = "2026-11-21"
+site = "dropbox.com"
+serves = ["site"]
+status = "draft"             # "verified" + last_verified once followed on a real account
 agent_clicks = true          # false = the agent opens the page, you click
 
 [actions.logout]
 url = "https://www.dropbox.com/account/security"
-steps = ["Under 'Web browsers', remove every session except the current one."]
-success = "Only the current browser session is listed."
-stop_if = ["sign_in", "two_factor", "captcha"]
+steps = ["Under \"Web browsers\", sign out of every session except the current one."]
+success = "Only the current browser session is listed under \"Web browsers\"."
 ```
 
-Recipes must contain no secrets and must use HTTPS links to the site itself. Check them with `accountsweep recipes validate`.
+Recipes may only link to the site itself over HTTPS, and their text may hold no links. The agent always stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings, whatever the recipe says, and never makes the final click of a deletion. See them with `accountsweep recipes list`; check one you wrote with `accountsweep recipes validate <file>`. The first eight (Google and Microsoft account pages, Adobe, Canva, Dropbox, LinkedIn) are drafts until each is followed on a real account.
 
 ## Data sources
 
@@ -123,10 +131,10 @@ Recipes must contain no secrets and must use HTTPS links to the site itself. Che
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
-- [ ] **M3:** recipes, browser actions, verification, audit log (**Basic complete**)
+- [ ] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification ✓, report and skill ✓, Claude Code plugin ✓; left: following the recipes on real accounts (**then Basic is complete**)
 - [ ] **M4:** Advanced: own Gmail OAuth, per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
-- [ ] **M6:** skill evals, docs, v0.1 release
+- [ ] **M6:** skill evals, docs, release workflow, v0.1
 
 Later: local web review page, Outlook, 1Password, French/Arabic, winget/Homebrew.
 
