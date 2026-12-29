@@ -52,7 +52,7 @@ Grouping and classification are data, not code. To add a subject phrase, a bulk-
 
 Run the evals when you change what the skill tells the agent: see [evals/README.md](evals/README.md).
 
-`cargo test -p accountsweep-core --test skill` checks that the skill covers every instruction, stop and result, and that its examples follow the schemas. With Claude Code installed, `claude plugin validate .` checks the manifests, and `claude --plugin-dir .` tries the plugin from your checkout. The plugin has no `version` on purpose: until v0.1, each commit is a new version.
+`cargo test -p accountsweep-core --test skill` checks that the skill covers every instruction, stop and result, and that its examples follow the schemas. With Claude Code installed, `claude plugin validate .` checks the manifests, and `claude --plugin-dir .` tries the plugin from your checkout. The plugin has a `version` since v0.1, so users get skill changes with each release.
 
 ## Changing a schema
 

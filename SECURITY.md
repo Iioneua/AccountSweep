@@ -18,7 +18,7 @@ This is a small volunteer project. We aim to acknowledge reports within 7 days a
 
 ## Supported versions
 
-AccountSweep is pre-alpha. Only the latest commit on `main` (and, once released, the latest release) receives fixes.
+AccountSweep is an early release. Only the latest release and the latest commit on `main` receive fixes.
 
 ## Scope
 

@@ -2,8 +2,6 @@
 
 The agent installs the tool for you. This page is for doing it yourself, or checking what the agent did.
 
-> **Before v0.1 is published there are no downloads.** Use [From source](#from-source).
-
 ## Download
 
 Get the file for your computer, and `SHA256SUMS`, from the [latest release](https://github.com/Iioneua/AccountSweep/releases/latest):
