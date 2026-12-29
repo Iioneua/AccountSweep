@@ -10,7 +10,7 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
 
 ## Every release
 
-1. Run `evals/run.sh` on the commit you will tag. Every case must pass.
+1. Run the **Skill evals** workflow, or `evals/run.sh`, on the commit you will tag ([evals/README.md](../evals/README.md)). Every case must pass.
 2. In a pull request, set the version in `Cargo.toml` (`[workspace.package]` and the `accountsweep-core` dependency), and run `cargo check` to update `Cargo.lock`. For v0.1, also:
    - in `SKILL.md`, make the first install choice the release download with the SHA-256 check from [install.md](install.md), and keep `cargo install` as the fallback;
    - give `.claude-plugin/plugin.json` a `version` (D134);
