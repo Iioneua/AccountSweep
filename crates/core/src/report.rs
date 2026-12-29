@@ -1,5 +1,5 @@
-//! The report: what was found, what the user chose and what to do next, as
-//! a web page saved on this computer (`report.html`), Markdown, or JSON
+//! The report: what was found, what the user chose, what was done about it
+//! and what to do next, as a web page saved on this computer (`report.html`), Markdown, or JSON
 //! (`report.v1`).
 //!
 //! Everything in it comes from the local database. Site names come from
@@ -143,7 +143,10 @@ pub enum PlanStatus {
     Pending,
     /// The user chose to change nothing.
     NothingToChange,
-    /// Nothing chosen yet (or the last choice expired).
+    /// The user approved steps and some were acted on, but the approval has
+    /// since ended (24 hours): what was done stays in the report.
+    Expired,
+    /// Nothing chosen yet (or the last choice expired unused).
     NotChosen,
 }
 
@@ -173,6 +176,64 @@ pub struct PlanStep {
     pub action: UserAction,
     /// The step in words, as in the read-back.
     pub text: String,
+    /// What happened to it; none if nothing was recorded yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+}
+
+/// What happened to an approved step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    /// One of [`crate::recipes::RESULTS`].
+    pub result: String,
+    /// Why it stopped (one of [`crate::recipes::REASONS`]), if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The result comes from the tool's own check of the page.
+    pub checked_on_page: bool,
+    /// When it was recorded (RFC 3339).
+    pub at: String,
+}
+
+impl Outcome {
+    /// The result in words: "done", "couldn't be done (…)", ...
+    fn text(&self) -> String {
+        let text = match self.result.as_str() {
+            "done_verified" => "done, checked on the page",
+            "done_user_confirmed" => "done, not checked by AccountSweep",
+            "handed_to_user" => "left for you to finish",
+            "skipped" => "skipped",
+            _ => "couldn't be done",
+        };
+        match self.why() {
+            Some(why) => format!("{text} ({why})"),
+            None => text.into(),
+        }
+    }
+
+    /// Why the step isn't done, if that is known.
+    fn why(&self) -> Option<&'static str> {
+        if self.result == "failed" && self.checked_on_page {
+            return Some("it was still listed when the page was read again");
+        }
+        self.reason.as_deref().and_then(reason_text)
+    }
+}
+
+/// A stop reason in words.
+fn reason_text(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "sign_in" => "the site asked you to sign in",
+        "password" => "the site asked for your password",
+        "two_factor" => "the site asked for a verification code",
+        "captcha" => "the site asked to prove you're not a robot",
+        "payment" => "the site asked for a payment",
+        "different_account" => "the site was open on another account",
+        "unexpected_warning" => "the site showed an unexpected warning",
+        "wrong_page" => "the page wasn't the one expected",
+        "button_missing" => "the option wasn't on the page",
+        _ => return None,
+    })
 }
 
 /// One breach of an item's site.
@@ -286,6 +347,26 @@ fn decided_at(choices: &[StoredChoice]) -> Option<String> {
         .map(|(_, t)| t.to_string())
 }
 
+/// What was recorded for an approved choice (none while it's pending).
+fn outcome_of(store: &Store, choice: &StoredChoice) -> Result<Option<Outcome>> {
+    let Some(at) = choice.approved_at.as_deref() else {
+        return Ok(None);
+    };
+    let Some(step) = store.step_result(&choice.account_id, at)? else {
+        return Ok(None);
+    };
+    // `mark` can't change a result the page check gave, so a checked step
+    // that failed is one the page still listed.
+    let checked_on_page = step.result == "done_verified"
+        || (step.result == "failed" && store.page_checked(&choice.account_id, at)?);
+    Ok(Some(Outcome {
+        result: step.result,
+        reason: step.reason,
+        checked_on_page,
+        at: step.marked_at,
+    }))
+}
+
 fn plan_of(store: &Store, list: &ReviewList, now: OffsetDateTime) -> Result<Plan> {
     let (status, choices, decided) = match flow::review_state(store, now)? {
         ReviewState::Approved(c) => {
@@ -301,21 +382,36 @@ fn plan_of(store: &Store, list: &ReviewList, now: OffsetDateTime) -> Result<Plan
             Vec::new(),
             flow::review_closed_at(store)?,
         ),
-        ReviewState::Open => (PlanStatus::NotChosen, Vec::new(), None),
+        ReviewState::Open => {
+            let old = store.choices("approved")?;
+            let mut acted_on = false;
+            for c in &old {
+                acted_on |= outcome_of(store, c)?.is_some();
+            }
+            if acted_on {
+                let at = decided_at(&old);
+                (PlanStatus::Expired, old, at)
+            } else {
+                (PlanStatus::NotChosen, Vec::new(), None)
+            }
+        }
     };
-    let steps = choices
-        .iter()
-        .filter_map(|c| {
-            let item = list.items.iter().find(|a| a.id == c.account_id)?;
-            let action = UserAction::parse(&c.action)?;
-            Some(PlanStep {
-                id: item.id.clone(),
-                site: item.site.clone(),
-                action,
-                text: review::step_text(item, action),
-            })
-        })
-        .collect();
+    let mut steps = Vec::with_capacity(choices.len());
+    for c in &choices {
+        let Some(item) = list.items.iter().find(|a| a.id == c.account_id) else {
+            continue;
+        };
+        let Some(action) = UserAction::parse(&c.action) else {
+            continue;
+        };
+        steps.push(PlanStep {
+            id: item.id.clone(),
+            site: item.site.clone(),
+            action,
+            text: review::step_text(item, action),
+            outcome: outcome_of(store, c)?,
+        });
+    }
     let valid_until = decided
         .as_deref()
         .and_then(parse_time)
@@ -456,10 +552,7 @@ fn next_steps_of(items: &[Item], plan: &Plan, checks: &Checks) -> Vec<String> {
         ));
     }
     match plan.status {
-        PlanStatus::Approved => steps.push(
-            "Do the steps in your plan yourself, site by site: AccountSweep doesn't carry them out yet."
-                .into(),
-        ),
+        PlanStatus::Approved | PlanStatus::Expired => steps.extend(left_to_do(plan)),
         PlanStatus::Pending => steps.push(
             "Confirm or change your plan: run `accountsweep next` (or ask your AI agent to continue the sweep)."
                 .into(),
@@ -496,6 +589,49 @@ fn next_steps_of(items: &[Item], plan: &Plan, checks: &Checks) -> Vec<String> {
         _ => {}
     }
     steps
+}
+
+/// What an approved plan leaves for the user: steps to finish, steps that
+/// couldn't be done, and steps nothing was recorded for.
+fn left_to_do(plan: &Plan) -> Vec<String> {
+    let mut left: Vec<String> = Vec::new();
+    for (result, head) in [
+        ("handed_to_user", "Finish this yourself"),
+        ("failed", "This couldn't be done, so try it yourself"),
+    ] {
+        left.extend(plan.steps.iter().filter_map(|s| {
+            let o = s.outcome.as_ref().filter(|o| o.result == result)?;
+            let why = o.why().map(|w| format!(" ({w})")).unwrap_or_default();
+            Some(format!("{head}: {}{why}.", s.text))
+        }));
+    }
+    let more = left.len().saturating_sub(MAX_NAMES);
+    if more > 0 {
+        left.truncate(MAX_NAMES);
+        left.push(format!(
+            "{more} more step{} of your plan {} for you: see your plan above.",
+            plural(more),
+            if more == 1 { "is left" } else { "are left" }
+        ));
+    }
+    let open = plan.steps.iter().filter(|s| s.outcome.is_none()).count();
+    if open > 0 {
+        let what = format!(
+            "{open} step{} of your plan {} been done yet",
+            plural(open),
+            if open == 1 { "hasn't" } else { "haven't" }
+        );
+        left.push(if plan.status == PlanStatus::Expired {
+            format!(
+                "{what}, and your approval has ended: run `accountsweep next` (or ask your AI agent to continue the sweep) to choose again."
+            )
+        } else {
+            format!(
+                "{what}: run `accountsweep next` (or ask your AI agent to continue the sweep)."
+            )
+        });
+    }
+    left
 }
 
 fn plural(n: usize) -> &'static str {
@@ -724,12 +860,59 @@ fn plan_line(plan: &Plan) -> String {
         .map(|t| t.chars().take(10).collect::<String>())
         .unwrap_or_default();
     match plan.status {
-        PlanStatus::Approved => format!(
-            "You approved these steps on {day}. AccountSweep doesn't carry them out yet: do them yourself, site by site."
+        PlanStatus::Approved => {
+            format!("You approved these steps on {day}. {}", progress_text(plan))
+        }
+        PlanStatus::Expired => format!(
+            "You approved these steps on {day}; that approval has ended (it lasts 24 hours). {}",
+            progress_text(plan)
         ),
         PlanStatus::Pending => "You chose these steps but haven't confirmed them yet.".into(),
         PlanStatus::NothingToChange => "You chose not to change anything.".into(),
         PlanStatus::NotChosen => "You haven't chosen anything yet.".into(),
+    }
+}
+
+/// "2 done (1 checked on the page), 1 skipped, 1 not done yet."
+fn progress_text(plan: &Plan) -> String {
+    let results = plan
+        .steps
+        .iter()
+        .filter_map(|s| s.outcome.as_ref())
+        .map(|o| o.result.as_str());
+    let mut parts = flow::result_counts(results);
+    if parts.is_empty() {
+        return "Nothing has been done yet.".into();
+    }
+    let open = plan.steps.iter().filter(|s| s.outcome.is_none()).count();
+    if open > 0 {
+        parts.push(format!("{open} not done yet"));
+    }
+    format!("So far: {}.", parts.join(", "))
+}
+
+/// A step's result in words, for the plan list.
+fn outcome_text(step: &PlanStep, plan: &Plan) -> Option<String> {
+    match &step.outcome {
+        Some(o) => Some(o.text()),
+        None if matches!(plan.status, PlanStatus::Approved | PlanStatus::Expired) => {
+            Some("not done yet".into())
+        }
+        None => None,
+    }
+}
+
+/// "revoke. Result: done, checked on the page" (just the choice before any result).
+fn chosen_text(item: &Item, action: UserAction, plan: &Plan) -> String {
+    let choice = choice_text(action);
+    let outcome = plan
+        .steps
+        .iter()
+        .find(|s| s.id == item.id)
+        .and_then(|s| s.outcome.as_ref());
+    match outcome {
+        Some(o) => format!("{choice}. Result: {}", o.text()),
+        None => choice.into(),
     }
 }
 
@@ -874,7 +1057,13 @@ fn html(r: &Report) -> String {
     if !r.plan.steps.is_empty() {
         s.push_str("<ol class=\"plan\">\n");
         for step in &r.plan.steps {
-            s.push_str(&format!("<li>{}</li>\n", e(&capitalize(&step.text))));
+            let outcome = outcome_text(step, &r.plan)
+                .map(|o| format!("<div class=\"muted\">Result: {}</div>", e(&o)))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "<li>{}{outcome}</li>\n",
+                e(&capitalize(&step.text))
+            ));
         }
         s.push_str("</ol>\n");
     }
@@ -900,7 +1089,7 @@ fn html(r: &Report) -> String {
             group.len()
         ));
         for i in group {
-            s.push_str(&html_row(i));
+            s.push_str(&html_row(i, &r.plan));
         }
         s.push_str("</tbody>\n</table>\n");
     }
@@ -955,7 +1144,7 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-fn html_row(i: &Item) -> String {
+fn html_row(i: &Item, plan: &Plan) -> String {
     let e = escape_html;
     let mut name = e(&i.site);
     if let Some(w) = where_text(i) {
@@ -999,7 +1188,7 @@ fn html_row(i: &Item) -> String {
     if let Some(c) = i.chosen {
         why.push_str(&format!(
             "<div><span class=\"chosen\">Your choice: {}</span></div>",
-            e(choice_text(c))
+            e(&chosen_text(i, c, plan))
         ));
     }
     format!(
@@ -1061,7 +1250,14 @@ fn markdown(r: &Report) -> String {
 
     s.push_str(&format!("## Your plan\n\n{}\n\n", m(&plan_line(&r.plan))));
     for (n, step) in r.plan.steps.iter().enumerate() {
-        s.push_str(&format!("{}. {}\n", n + 1, m(&capitalize(&step.text))));
+        let outcome = outcome_text(step, &r.plan)
+            .map(|o| format!(": **{}**", m(&o)))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "{}. {}{outcome}\n",
+            n + 1,
+            m(&capitalize(&step.text))
+        ));
     }
     if !r.plan.steps.is_empty() {
         s.push('\n');
@@ -1107,7 +1303,10 @@ fn markdown(r: &Report) -> String {
                 ));
             }
             if let Some(c) = i.chosen {
-                why.push_str(&format!("<br>**Your choice: {}**", m(choice_text(c))));
+                why.push_str(&format!(
+                    "<br>**Your choice: {}**",
+                    m(&chosen_text(i, c, &r.plan))
+                ));
             }
             s.push_str(&format!(
                 "| {name} | {} | {} | {why} |\n",
@@ -1132,6 +1331,7 @@ fn markdown(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipes;
 
     #[test]
     fn html_escaping_covers_markup_and_quotes() {
@@ -1181,6 +1381,26 @@ mod tests {
             join_names(&many),
             "S1, S2, S3, S4, S5, S6, S7, S8 and 2 more"
         );
+    }
+
+    #[test]
+    fn every_stop_reason_and_result_has_words() {
+        for reason in recipes::REASONS {
+            assert!(reason_text(reason).is_some(), "{reason}");
+        }
+        let texts: BTreeSet<String> = recipes::RESULTS
+            .iter()
+            .map(|r| {
+                Outcome {
+                    result: (*r).into(),
+                    reason: None,
+                    checked_on_page: false,
+                    at: String::new(),
+                }
+                .text()
+            })
+            .collect();
+        assert_eq!(texts.len(), recipes::RESULTS.len(), "{texts:?}");
     }
 
     #[test]

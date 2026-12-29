@@ -1440,24 +1440,13 @@ fn the_report_lists_everything_with_the_plan_and_next_steps() {
     assert!(
         r.next_steps
             .iter()
-            .any(|s| s.contains("Do the steps in your plan yourself")),
+            .any(|s| s.starts_with("3 steps of your plan haven't been done yet: run")),
         "{:?}",
         r.next_steps
     );
     assert_eq!(r.credits, [hibp::ATTRIBUTION]);
 
-    // JSON follows report.v1.
-    let json: Value =
-        serde_json::from_str(&report::render(&r, report::Format::Json).expect("renders"))
-            .expect("JSON");
-    let doc: Value =
-        serde_json::from_str(schemas::get("report.v1").expect("schema").json).expect("schema");
-    let validator = jsonschema::draft202012::new(&doc).expect("compiles");
-    let errors: Vec<String> = validator
-        .iter_errors(&json)
-        .map(|e| e.to_string())
-        .collect();
-    assert!(errors.is_empty(), "{errors:?}");
+    assert_valid_report(&r);
 
     // The page: no script can run, nothing is loaded, every name escaped.
     let html = report::render(&r, report::Format::Html).expect("renders");
@@ -1490,6 +1479,21 @@ fn the_report_lists_everything_with_the_plan_and_next_steps() {
     drop(store);
     store::purge(home.path()).expect("purges");
     assert!(!path.exists());
+}
+
+/// `r` as JSON follows report.v1.
+fn assert_valid_report(r: &report::Report) {
+    let json: Value =
+        serde_json::from_str(&report::render(r, report::Format::Json).expect("renders"))
+            .expect("JSON");
+    let doc: Value =
+        serde_json::from_str(schemas::get("report.v1").expect("schema").json).expect("schema");
+    let validator = jsonschema::draft202012::new(&doc).expect("compiles");
+    let errors: Vec<String> = validator
+        .iter_errors(&json)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// Follow `next` through every `connector_read`, ingesting each search's
@@ -2644,6 +2648,85 @@ fn two_revokes(name: &str) -> (TempHome, Store, Vec<String>) {
     assert_eq!(ids.len(), 3);
     flow::mark(&store, &ids[0], "done_user_confirmed", None, at(1)).expect("marks");
     (home, store, ids)
+}
+
+#[test]
+fn the_report_says_what_was_done_and_what_is_left() {
+    let (home, store, ids) = two_revokes("report-results");
+    let (notes, planner) = (&ids[1], &ids[2]);
+    let kind = PageKind::GoogleConnections;
+
+    // Midway: one step done, two to go.
+    let r = report::build(&store, at(1)).expect("builds");
+    let html = report::render(&r, report::Format::Html).expect("renders");
+    assert!(html.contains("So far: 1 done, 2 not done yet."), "{html}");
+    assert!(html.contains("Result: not done yet"), "{html}");
+
+    // Example Notes is gone from its page; Example Planner is still listed.
+    for item in [notes, planner] {
+        flow::mark(&store, item, "done_user_confirmed", None, at(1)).expect("marks");
+    }
+    pages::ingest_page(
+        &store,
+        kind,
+        &page_json(kind, "read", &["Example Planner"]),
+        &[notes.clone(), planner.clone()],
+        at(1),
+    )
+    .expect("ingests");
+    // The shop stopped for something the user can't clear.
+    flow::mark(&store, &ids[0], "handed_to_user", Some("payment"), at(1)).expect("marks");
+
+    let r = report::build(&store, at(2)).expect("builds");
+    assert_valid_report(&r);
+    let outcomes: Vec<(&str, Option<&str>, bool)> = r
+        .plan
+        .steps
+        .iter()
+        .map(|s| {
+            let o = s.outcome.as_ref().expect("a result");
+            (o.result.as_str(), o.reason.as_deref(), o.checked_on_page)
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("handed_to_user", Some("payment"), false),
+            ("done_verified", None, true),
+            ("failed", None, true),
+        ]
+    );
+    for expected in [
+        "Finish this yourself: log out of Example Shop everywhere and change its password (the site asked for a payment).",
+        "This couldn't be done, so try it yourself: revoke Example Planner's access to your Google account (it was still listed when the page was read again).",
+    ] {
+        assert!(
+            r.next_steps.iter().any(|s| s == expected),
+            "{:?}",
+            r.next_steps
+        );
+    }
+    let html = report::render(&r, report::Format::Html).expect("renders");
+    assert!(
+        html.contains("So far: 1 done (1 checked on the page), 1 left for you to finish, 1 couldn&#39;t be done."),
+        "{html}"
+    );
+    assert!(
+        html.contains("Your choice: revoke. Result: done, checked on the page"),
+        "{html}"
+    );
+    let md = report::render(&r, report::Format::Md).expect("renders");
+    assert!(md.contains(": **done, checked on the page**"), "{md}");
+
+    // The approval ends after 24 hours; what was done stays in the report.
+    let r = report::build(&store, at(48)).expect("builds");
+    assert_eq!(r.plan.status, report::PlanStatus::Expired);
+    assert_valid_report(&r);
+    assert_eq!(r.plan.steps.len(), 3);
+    let html = report::render(&r, report::Format::Html).expect("renders");
+    assert!(html.contains("that approval has ended"), "{html}");
+    assert!(html.contains("Result: done, checked on the page"), "{html}");
+    drop(home);
 }
 
 #[test]

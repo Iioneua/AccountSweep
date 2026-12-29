@@ -610,7 +610,7 @@ pub fn review_closed_at(store: &Store) -> Result<Option<String>> {
 }
 
 const REPORT_SAY: &str =
-    "Saving a report of what was found as a web page on this computer. Nothing is sent.";
+    "Saving a report of what was found and done as a web page on this computer. Nothing is sent.";
 
 /// The `report` run, when the user decided (at `decided`) after the last
 /// report was saved.
@@ -635,7 +635,7 @@ fn report_step(store: &Store, decided: Option<&str>) -> Result<Option<Instructio
 fn saved_text(store: &Store) -> Result<String> {
     Ok(match report::last_saved(store)? {
         Some((path, _)) => format!(
-            " Your report is saved on this computer: {path} (open it in your browser; it lists everything found, your plan and next steps)."
+            " Your report is saved on this computer: {path} (open it in your browser; it lists everything found, what was done and next steps)."
         ),
         None => String::new(),
     })
@@ -1063,15 +1063,12 @@ pub fn act_instruction(
     }
 }
 
-/// "Of the 3 steps you approved: 2 done, 1 skipped. ..."
-fn results_text(store: &Store, choices: &[StoredChoice]) -> Result<String> {
-    let mut count = std::collections::BTreeMap::<String, usize>::new();
-    for c in choices {
-        if let Some(at) = c.approved_at.as_deref()
-            && let Some((result, _)) = store.result_of(&c.account_id, at)?
-        {
-            *count.entry(result).or_default() += 1;
-        }
+/// Results of steps, counted in words: "2 done (1 checked on the page)",
+/// "1 skipped", ... Empty if there are none.
+pub(crate) fn result_counts<'a>(results: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut count = std::collections::BTreeMap::<&str, usize>::new();
+    for r in results {
+        *count.entry(r).or_default() += 1;
     }
     let n = |k: &str| count.get(k).copied().unwrap_or(0);
     let verified = n("done_verified");
@@ -1092,6 +1089,20 @@ fn results_text(store: &Store, choices: &[StoredChoice]) -> Result<String> {
             parts.push(format!("{} {text}", n(key)));
         }
     }
+    parts
+}
+
+/// "Of the 3 steps you approved: 2 done, 1 skipped. ..."
+fn results_text(store: &Store, choices: &[StoredChoice]) -> Result<String> {
+    let mut results = Vec::with_capacity(choices.len());
+    for c in choices {
+        if let Some(at) = c.approved_at.as_deref()
+            && let Some((result, _)) = store.result_of(&c.account_id, at)?
+        {
+            results.push(result);
+        }
+    }
+    let parts = result_counts(results.iter().map(String::as_str));
     let total = choices.len();
     Ok(format!(
         "Of the {total} step{} you approved: {}. `accountsweep log` lists what was done; `accountsweep approve --reset` starts the review again.",
