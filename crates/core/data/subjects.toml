@@ -24,6 +24,12 @@ contains = ["receipt", "invoice", "order confirmation", "your order", "payment r
 name = "subscription"
 contains = ["your subscription", "subscription confirmed", "renewal", "renews", "free trial", "membership"]
 
+# The phrases of the `account_notices` search (queries.toml), for mail whose
+# subject the tool reads itself.
+[[category]]
+name = "account_notice"
+contains = ["new sign-in", "new sign in", "new login", "our terms", "terms of service", "terms of use", "privacy policy"]
+
 [[category]]
 name = "newsletter"
 contains = ["newsletter", "digest", "weekly update", "this week"]

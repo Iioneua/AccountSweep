@@ -4,10 +4,9 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
 
 ## Before v0.1
 
-- [ ] [PR 21](https://github.com/Iioneua/AccountSweep/pull/21) is merged. Without it, removing a Google linked app stops at once with `wrong_page`.
 - [ ] The skill evals pass with a real model.
 
-Real-account testing has ended and isn't a blocker (D138). Recipes nobody followed ship as `draft`, and the README, quick start and [release notes](releases/v0.1.0.md) say which.
+Real-account testing has ended and isn't a blocker (D142). Recipes nobody followed ship as `draft`, and the README, quick start and [release notes](releases/v0.1.0.md) say which.
 
 ## Every release
 

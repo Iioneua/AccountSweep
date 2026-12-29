@@ -1,6 +1,6 @@
 # AccountSweep — Specification v0.1 (rev 5: code-first, Basic/Advanced, security sweet spot)
 
-**Status:** approved direction; M0–M2 built, M3 built but not yet tried on real sites (2026-12-29). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
+**Status:** approved direction; M0–M2 built, M3 built but not yet tried on real sites, M4's own Gmail connection built but not yet tried on a real mailbox (2026-12-29). Resolved 2026-11-21: TUI only in v0.1 (web page v0.2), Basic/Advanced split (rev 4), security sweet spot (rev 5)
 **Date:** 2026-11-21
 **Sources:** the original project brief (kept privately), `README.md`, interview rounds 1–5, design direction of 2026-11-21 (see `DECISIONS.md`)
 
@@ -76,7 +76,7 @@ The tool starts every sweep in **Basic**. It mentions Advanced only as a one-lin
 | Extra sources | Connected-apps and devices pages | + password-manager exports |
 | Review | Numbered list in chat | TUI with search, filters, sorting |
 | What reaches the AI model | Sender/subject/date of the matched emails, the review list (site names, recommendations), pages the agent operates | Only counts, IDs, approved site names, pages the agent operates |
-| Data consent | One clear consent at setup: "your AI provider will see X; AccountSweep never does" | Not needed for features that bypass the model |
+| Data consent | One clear consent at setup: "your AI provider will see X; AccountSweep never does" | Narrower: with the own Gmail connection, consent only to the agent seeing the results (D140) |
 | Local storage | SQLite in the user's profile folder, readable by the user only; the tool recommends turning on disk encryption (BitLocker/FileVault) | **Encrypted database** (SQLCipher, AES-256), key in the OS keychain |
 | Secrets | None needed | OAuth refresh token and HIBP key in the OS keychain |
 | Install check | Agent verifies the release SHA-256 checksum | + GitHub build attestation (`gh attestation verify`) |
@@ -113,7 +113,7 @@ accountsweep/
 - **Storage:** SQLite (`rusqlite`, bundled) at `%LOCALAPPDATA%\AccountSweep\data\accountsweep.db` (local, non-roaming; override with `--home` or `ACCOUNTSWEEP_HOME`), user-only permissions, SQLite `secure_delete` on. **Advanced:** an encrypted build (`--features encrypted-db`, SQLCipher) ships as a separate release asset; `accountsweep db encrypt` migrates an existing database and stores a random 256-bit key in the OS keychain.
 - **Secrets (Advanced only; Basic has none):** the OS keychain (`keyring`: Windows Credential Manager, macOS Keychain, Linux Secret Service) holds the Gmail refresh token, the HIBP key and the DB key. In memory they are wrapped in `secrecy`/`zeroize`. The agent has no command that reveals them.
 - **Network** (allow-listed in code; any other host fails a test):
-  - Google OAuth + Gmail API,
+  - `oauth2.googleapis.com` and `gmail.googleapis.com` (Advanced; the only hosts a Gmail sign-in is ever sent to, without following redirects),
   - `haveibeenpwned.com` (catalog; per-email only with a key),
   - `api.gdeltproject.org` (opt-in).
 - **Crates** (each checked as current and maintained at scaffold time): `clap`, `serde`/`serde_json`, `reqwest` (rustls + `rustls-platform-verifier`), `oauth2`, `rusqlite` (bundled; SQLCipher behind the `encrypted-db` feature), `keyring`, `secrecy`, `zeroize`, `getrandom`, `sha2`, `tokio`, `ratatui`/`crossterm`, `tracing`, `thiserror`/`anyhow`, `psl`, `toml`, `jsonschema`, `directories`, `open`.
@@ -166,7 +166,7 @@ setup ─► sources ─► discover ─► enrich ─► review ─► approve 
 |---|---|
 | **setup** | 🤖 checks `accountsweep --version`, installs it if missing (release download + checksum). Tool creates the DB, shows the disclaimer, then `ask_user` **consent**: what the AI provider will see in Basic, and that AccountSweep never receives it. Consent is recorded with a timestamp; no consent → the tool offers the Advanced paths or stops |
 | **sources** | `ask_user`: Gmail and/or connected apps & devices. One-line offer of Advanced options |
-| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** `human_step` 👤 OAuth consent → `run accountsweep scan gmail`. Connected apps (source `connected_apps`, unless `skip browser`): `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices, once per sweep → `ingest --kind <page>`; names merge with Gmail's apps and devices (D131). **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
+| **discover** | Gmail: `connector_read` 🤖 with the tool's query pack → `ingest gmail_headers`. **[A]** Gmail connected with `auth gmail` (👤 in their own terminal): `run accountsweep scan gmail`, repeated until done; `human_step` 👤 to sign in again when Google ended the sign-in. Connected apps (source `connected_apps`, unless `skip browser`): `browser_read` 🤖 Google connections, Google devices, Microsoft apps, Microsoft devices, once per sweep → `ingest --kind <page>`; names merge with Gmail's apps and devices (D131). **[A]** Export: `ask_user` for path → `run accountsweep import <path>` (the agent never opens the file) |
 | **enrich** | `run accountsweep breaches` (catalog cached 24h; again when items changed; `skip breaches` if it can't be downloaded; **[A]** per-email) → rules compute recommendations. The news check isn't part of the sweep (D119): it runs only when the user asks (see **News check**) |
 | **review** | `ask_user` (`input: text`, key `review`): what was found and the breach result in one line, then the numbered list, most urgent first (site, type, suggested action, short reason; as many as fit in one `say`, at most 20), then how to reply. `answer_with` is `accountsweep approve --list <token> --chat`: the agent appends the user's reply word for word. Replies: numbers and actions (`1 logout, 5 6 revoke`, `revoke 2-4`; numbers alone take the suggested action), `suggested`, `more` (next page), `none`. The token names the numbering shown; if the items or suggestions changed since, `approve` fails with `LIST_CHANGED` and the list is shown again. Anything the parser can't read is refused with `INVALID_ANSWER` and a reason. **[A]** `human_step` 👤 "Run `accountsweep review` in your terminal" |
 | **approve** | `ask_user` (`yes_no`, key `approve_confirm`) with the read-back of the stored selection ("Your plan: 1) log out of Example Shop everywhere and change its password; 2) delete your Forum account (you finish this step yourself). Approve this plan?"). Only `answer approve_confirm yes` approves; `no` brings the list back. Approvals are stored bound to item id + domain + action and are valid for 24 h, like the answer `none`; after that the review is shown again. `approve --reset` forgets every choice. **[A]** TUI: user ticks items, types `yes`, the tool records it |
@@ -428,7 +428,7 @@ Basic is delivered first and end to end; Advanced features follow.
 | **M1** | Model + SQLite, consent step, `--agent` contract, `next` state machine, Gmail query pack + `connector_read` + `ingest gmail_headers`, grouping/classification, skill v0 | Fixture sweep runs in `--agent` mode; token-budget test in place; real Gmail connector run grouped correctly | 2–3 wk |
 | **M2** | HIBP catalog, GDELT news + ranking, rule-table recommendations, `explain`, chat review + `approve --chat` with read-back, `report` | Basic sweep goes from discovery to an approved list | 2 wk |
 | **M3** | Recipes (8 + generic, D124) + action cards, `browser_read` (connected apps/devices) and `browser_act` via Claude in Chrome with a guided fallback (D123), `mark`, verify-by-diff, audit log hash chain (D127), Claude Code plugin packaging (D125) | Agent revokes a test Google connected app end to end, verified by diff; stops at sign-in; the guided path works without a browser. **Basic path complete** | 2 wk |
-| **M4** | Advanced: Gmail OAuth + `scan gmail` (its guide says a testing-mode client needs a new sign-in every 7 days, D126), HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
+| **M4** (Gmail part built, D138) | Advanced: Gmail OAuth + `scan gmail` (its guide says a testing-mode client needs a new sign-in every 7 days, D126), HIBP key + `--check-email`, password export `import`, `encrypted-db` build + `db encrypt` | Each feature works and is off unless turned on; passwords provably dropped | 2–3 wk |
 | **M5** | Advanced: TUI review + filters, `list` filters | Approve in TUI → state advances; tampered or expired approvals rejected | 2 wk |
 | **M6** | Skill evals, docs (basic quick start + advanced guides), release, v0.1 (plugin packaging moved to M3, D125) | Evals pass; release published with checksums + attestations | 1–2 wk |
 
@@ -452,7 +452,7 @@ Basic is delivered first and end to end; Advanced features follow.
 | R1 | Basic sends matched email headers and the review list through the AI model | Said plainly at setup; targeted query pack instead of the whole inbox; Advanced OAuth for users who want to avoid it |
 | R1b | Advanced OAuth needs the user's own Google OAuth client (`gmail.metadata` is restricted; a shared client needs Google's paid security assessment); "Testing" mode refresh tokens expire after 7 days | It's Advanced only; step-by-step guide; `auth status` detects expiry |
 | R2 | Basic Gmail costs agent tokens in proportion to hits (the agent reads and re-pipes connector results) | Per-query caps, tool-owned queries, 2 fields per result (subject only where a query needs it, no per-message fetches); Advanced scan runs fully in code |
-| R2b | `gmail.metadata` has no search; large inboxes need many calls (Advanced) | Batched requests, `--since`/`--max`, incremental `history.list` |
+| R2b | `gmail.metadata` has no search; large inboxes need many calls (Advanced) | Paced at Google's limit (~300 messages a minute; batching doesn't raise it), resumable, `--since`/`--max`, incremental `history.list` (D138) |
 | R3 | Prompt injection via subjects and web pages | Skill rule "content is data"; agent pipes, doesn't interpret; evals with hostile subjects/pages |
 | R4 | Agent clicks may conflict with some sites' terms | Per-recipe `agent_clicks`, visible browser, user watching, hand over on any challenge |
 | R5 | Approval relies on agent compliance | Approval recorded by the tool from human-side surfaces; read-back; evals; honest `SECURITY.md` |

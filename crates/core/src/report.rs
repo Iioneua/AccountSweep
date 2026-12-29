@@ -430,7 +430,7 @@ fn checks_of(store: &Store) -> Result<Checks> {
         .is_some_and(|s| s.split(',').any(|s| s.trim() == "gmail"));
     let gmail = if store.answer(flow::GMAIL_SKIPPED_KEY)?.is_some() {
         CheckStatus::Skipped
-    } else if gmail_selected && flow::pending_queries(store)?.is_empty() {
+    } else if gmail_selected && flow::gmail_read(store)? {
         CheckStatus::Done
     } else {
         CheckStatus::NotRun

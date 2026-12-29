@@ -681,14 +681,15 @@ fn recipes_are_listed_shown_and_checked() {
         ids.contains(&"dropbox") && ids.contains(&"generic"),
         "{ids:?}"
     );
-    // None has been followed on a real account yet.
-    assert!(
-        list["data"]
-            .as_array()
-            .expect("list")
-            .iter()
-            .all(|r| r["status"] == "draft")
-    );
+    // Only these have been followed on a real account.
+    let verified: Vec<&str> = list["data"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter(|r| r["status"] == "verified")
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(verified, ["google-connections"]);
 
     let dropbox = s.call(&["recipes", "show", "dropbox"], None);
     assert_eq!(dropbox["data"]["site"], "dropbox.com");
@@ -1022,4 +1023,21 @@ fn account_pages_and_a_checked_revoke_stay_within_budget() {
         say.contains("Of the 3 steps you approved: 2 done (1 checked on the page), 1 skipped."),
         "{say}"
     );
+}
+
+#[test]
+fn the_gmail_connection_is_off_until_the_user_sets_it_up() {
+    let mut s = AgentSession::new("gmail-off");
+    let status = s.call(&["auth", "status"], None);
+    assert_eq!(status["data"]["gmail"], "none");
+    assert_eq!(status["data"]["scanned"], false);
+    assert_eq!(
+        s.call(&["scan", "gmail"], None)["error"]["code"],
+        "SIGN_IN_REQUIRED"
+    );
+    // Signing in is for the user's own terminal.
+    let e = s.call(&["auth", "gmail"], None);
+    assert_eq!(e["error"]["code"], "USAGE");
+    assert_eq!(e["command"], "auth gmail");
+    assert_eq!(s.call(&["purge", "--yes"], None)["data"]["deleted"], true);
 }
