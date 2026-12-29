@@ -1,0 +1,109 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the binaries, checksums and attestations and puts
+# them on a DRAFT release. A person publishes it (docs/releasing.md).
+# Pull requests that touch this file only build, as a dry run.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # The older Ubuntu, so the binary runs on older glibc versions too.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      # No build cache: release binaries come from the tagged source only.
+      - run: cargo build --release --locked -p accountsweep --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir package dist
+          cp README.md LICENSE-MIT LICENSE-APACHE package/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/accountsweep.exe" package/
+            (cd package && 7z a "../dist/accountsweep-$TARGET.zip" .)
+          else
+            cp "target/$TARGET/release/accountsweep" package/
+            tar -czf "dist/accountsweep-$TARGET.tar.gz" -C package .
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accountsweep-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: checksums, attestations, draft release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release
+      id-token: write # sign the attestations
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Add the skill and the checksums
+        run: |
+          (cd skill && zip -r ../dist/accountsweep-skill.zip accountsweep)
+          cd dist
+          sha256sum accountsweep-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --verify-tag --draft
+          --title "AccountSweep $GITHUB_REF_NAME" --generate-notes
