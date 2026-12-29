@@ -31,9 +31,13 @@ crates/core/          library: data model, storage, workflow, agent contract
   tests/fixtures/     valid/ and invalid/ schema examples, plus a fake Gmail sweep
 crates/cli/           the `accountsweep` binary
 skill/accountsweep/   the agent skill (SKILL.md + references)
+evals/                checks that an agent follows the skill
+docs/                 user guides, and how to release
 ```
 
-`recipes/` and `docs/` arrive with later milestones.
+`recipes/` arrives with a later milestone.
+
+Changed the skill? Run the evals: see [evals/README.md](evals/README.md).
 
 ## Tuning rules
 
