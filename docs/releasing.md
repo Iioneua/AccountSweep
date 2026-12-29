@@ -4,9 +4,10 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
 
 ## Before v0.1
 
-- [ ] The browser steps were followed on real accounts, and the recipes that worked are marked `verified`: revoke a test Google app end to end, and stop at a real sign-in page.
-- [ ] The "not yet tried on real sites" notes are gone from the README and [quick-start.md](quick-start.md).
-- [ ] M4 and M5 are confirmed as coming after v0.1. This release plan assumes so; the roadmap lists them first.
+- [ ] [PR 21](https://github.com/Iioneua/AccountSweep/pull/21) is merged. Without it, removing a Google linked app stops at once with `wrong_page`.
+- [ ] The skill evals pass with a real model.
+
+Real-account testing has ended and isn't a blocker (D138). Recipes nobody followed ship as `draft`, and the README, quick start and [release notes](releases/v0.1.0.md) say which.
 
 ## Every release
 
@@ -22,6 +23,6 @@ For maintainers. A tag builds everything and leaves a **draft** release; nothing
    ```
 4. Wait for the **Release** workflow. It refuses a tag that doesn't match the version in `Cargo.toml`.
 5. On the draft release, download the file for your own computer, check it as [install.md](install.md) says, including `gh attestation verify`, and run a sweep with it.
-6. Edit the notes and publish.
+6. Read the notes and publish. They start with `docs/releases/<tag>.md`, if that file exists.
 
 If something is wrong, delete the draft and the tag, fix it, and start again. After publishing, never replace a file or move a tag: release a new version.

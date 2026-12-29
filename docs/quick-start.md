@@ -2,7 +2,7 @@
 
 Find the accounts tied to your Gmail address, see which sites had a known breach, and decide what to do. It needs no API keys and no setup beyond the install.
 
-> **Pre-release.** The browser steps (3 and 7) are built, but **not yet tried on real sites**. Watch them closely.
+> **Watch the browser steps (3 and 7).** Only the steps for removing a Google linked app were followed on a real account. The steps for the other sites are **untested drafts**: the agent says "Draft steps" on those, and stops when a page doesn't look as expected. The checks look for English page texts, so pages in another language stop too.
 
 ## What you need
 
