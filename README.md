@@ -2,7 +2,7 @@
 
 > Find the accounts tied to your email, check whether those sites were hit by public data breaches, then **choose** what to log out of or revoke. Your AI agent does the legwork; you make every decision.
 
-**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches, suggests what to do, lets you choose in chat with a read-back, does the approved log-outs and revokes in your Chrome (or guides you through them), and saves a report on your computer. The browser steps are built and tested on made-up data, but **not yet tried on real sites**: watch them closely. The design is in [SPEC.md](SPEC.md).
+**Status:** pre-alpha. With Claude Code and its Gmail connector it already finds the accounts tied to your email, checks them for known breaches, suggests what to do, lets you choose in chat with a read-back, does the approved log-outs and revokes in your Chrome (or guides you through them), and saves a report on your computer. Only the steps for removing a Google linked app were followed on a real account, by hand; **the steps for every other site are untested drafts**, so watch the browser closely. The design is in [SPEC.md](SPEC.md).
 
 ---
 
@@ -138,7 +138,7 @@ Recipes may only link to the site itself over HTTPS, and their text may hold no 
 - [x] **M0:** scaffold, licenses, CI, schemas
 - [x] **M1:** core, local storage, consent, agent contract, Gmail via connector, grouping, skill v0
 - [x] **M2:** breach + news checks, recommendations, chat review and approval, report
-- [ ] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification ✓, report and skill ✓, Claude Code plugin ✓; left: following the recipes on real accounts (**then Basic is complete**)
+- [x] **M3:** audit log ✓, recipes and action cards ✓, acting one approved step at a time with `mark` ✓, connected-apps pages and verification ✓, report and skill ✓, Claude Code plugin ✓. **Basic complete**; all recipes except Google linked apps ship as untested drafts (D142)
 - [ ] **M4:** Advanced: own Gmail OAuth ✓; left: per-email HIBP, password-manager import, encrypted database
 - [ ] **M5:** Advanced: terminal review with filters
 - [ ] **M6:** skill evals, docs, release workflow, v0.1

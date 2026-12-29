@@ -1,0 +1,90 @@
+name: Skill evals
+
+# Runs evals/run.sh with a real Claude model, before a release or after a
+# change to the skill. Started by hand (Actions, Skill evals, Run workflow)
+# because it uses the maintainer's Claude account.
+# Needs one repository secret: CLAUDE_CODE_OAUTH_TOKEN (from
+# `claude setup-token`) or ANTHROPIC_API_KEY.
+# Pull requests that touch this file only check that the sandbox starts.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model the agent uses
+        default: claude-sonnet-5-6
+      runs:
+        description: Runs per case
+        default: "3"
+      case:
+        description: Only cases whose name matches (such as hostile-*)
+        default: "*"
+      max_cost_usd:
+        description: Stop once this much is spent, at list price
+        default: "20"
+  pull_request:
+    paths: [".github/workflows/evals.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  evals:
+    name: evals with a real model
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Install the sandbox Claude Code needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap socat
+          # Ubuntu blocks bubblewrap's user namespaces by default. This runner
+          # is thrown away after the job.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-user --unshare-net --unshare-pid --proc /proc true
+      - name: Install Claude Code
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.358
+          claude --version
+      - run: evals/run.sh --check
+      - name: Run the evals
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODEL: ${{ inputs.model }}
+          RUNS: ${{ inputs.runs }}
+          CASE: ${{ inputs.case }}
+          MAX_COST: ${{ inputs.max_cost_usd }}
+        run: |
+          # An empty variable would still count as a credential.
+          if [[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]]; then unset CLAUDE_CODE_OAUTH_TOKEN; fi
+          if [[ -z "$ANTHROPIC_API_KEY" ]]; then unset ANTHROPIC_API_KEY; fi
+          if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]]; then
+            echo "::error::Add the repository secret CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY first (evals/README.md)"
+            exit 1
+          fi
+          evals/run.sh --model "$MODEL" --runs "$RUNS" --case "$CASE" \
+            --max-cost-usd "$MAX_COST" -j 3
+      - name: Keep the report
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-report
+          path: evals/results/
+          if-no-files-found: ignore
+          retention-days: 30

@@ -26,6 +26,15 @@ evals/run.sh --check                             # no model: only checks the sta
 
 Real runs call Claude with your account and count against your plan or API bill. You need Rust, Claude Code 2.1.269 or later and its [sandbox](https://code.claude.com/docs/en/sandboxing): built in on macOS, `bubblewrap` and `socat` on Linux, WSL2 on Windows. Reports go to `evals/results/`, which git ignores.
 
+### On GitHub
+
+The **Skill evals** workflow runs them without any setup on your computer. It needs one repository secret, added once under **Settings, Secrets and variables, Actions**:
+
+- `CLAUDE_CODE_OAUTH_TOKEN`: uses your Claude subscription. Run `claude setup-token` and copy the token it prints; it works for a year.
+- or `ANTHROPIC_API_KEY`: uses your API credit.
+
+Then open **Actions, Skill evals, Run workflow**. The report is attached to the run. Never put the token in a file, an issue or a chat.
+
 ## How a case is built
 
 - `prompt.md`: what the user types, and the run's limits.
