@@ -117,7 +117,7 @@ steps = ["Under \"Web browsers\", sign out of every session except the current o
 success = "Only the current browser session is listed under \"Web browsers\"."
 ```
 
-Recipes may only link to the site itself over HTTPS, and their text may hold no links. The agent always stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings, whatever the recipe says, and never makes the final click of a deletion. See them with `accountsweep recipes list`; check one you wrote with `accountsweep recipes validate <file>`. The first eight (Google and Microsoft account pages, Adobe, Canva, Dropbox, LinkedIn) are drafts until each is followed on a real account.
+Recipes may only link to the site itself over HTTPS, and their text may hold no links. The agent always stops at sign-in, passwords, 2FA, CAPTCHAs, payments, a different account and unexpected warnings, whatever the recipe says, and never makes the final click of a deletion. See them with `accountsweep recipes list`; check one you wrote with `accountsweep recipes validate <file>`. The first eight cover Google and Microsoft account pages, Adobe, Canva, Dropbox and LinkedIn. Google's connected apps is verified; the others are drafts until each is followed on a real account.
 
 ## Data sources
 
