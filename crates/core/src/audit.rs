@@ -60,6 +60,10 @@ pub enum Event {
     /// The user's answer to picking a stopped step up again (item + action;
     /// detail: `continue` or `later`).
     StepResumed,
+    /// The user connected the tool to their Gmail (Advanced, own sign-in).
+    GmailConnected,
+    /// The tool's Gmail connection was removed (`auth revoke`).
+    GmailDisconnected,
 }
 
 impl Event {
@@ -80,6 +84,8 @@ impl Event {
             Event::ResultMarked => "result_marked",
             Event::ResultVerified => "result_verified",
             Event::StepResumed => "step_resumed",
+            Event::GmailConnected => "gmail_connected",
+            Event::GmailDisconnected => "gmail_disconnected",
         }
     }
 }

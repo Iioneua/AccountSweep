@@ -127,10 +127,20 @@ Its envelope gives `data.path`; the `done` that follows repeats it. Tell the use
 ## human_step
 
 ```json
-{"schema":"accountsweep.next.v1","phase":"act","do":"human_step","say":"Please sign in in the browser window, then tell me when you're done."}
+{"schema":"accountsweep.next.v1","phase":"discover","do":"human_step","say":"Your Gmail sign-in for AccountSweep has ended ... run `accountsweep auth gmail` ... then tell me you're done. Or tell me to skip Gmail."}
 ```
 
-Tell the user `say`, wait for them, then call `next` again.
+Tell the user `say`, wait for them, then call `next` again. To skip Gmail instead, run `accountsweep skip gmail --agent`.
+
+## Gmail read by the tool itself
+
+Only if the user connected their Gmail with `accountsweep auth gmail`. The consent question then has the key `consent_list`, and there is no `connector_read`: you don't search Gmail. Instead:
+
+```json
+{"schema":"accountsweep.next.v1","phase":"discover","do":"run","command":["accountsweep","scan","gmail","--agent"],"say":"Reading your inbox's headers directly from Gmail. ..."}
+```
+
+One run takes about 90 seconds, so give the command a time limit of at least 2 minutes. `next` returns the same instruction until the scan is done (`data.done`), usually up to 7 times; tell the user only the first time, then how far it is (`data.read_total`).
 
 ## say
 

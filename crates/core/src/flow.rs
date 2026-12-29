@@ -4,7 +4,8 @@
 //! looks at what is stored and returns exactly one instruction (`next.v1`).
 //! Answers, ingests and skips are what move the sweep forward.
 //!
-//! So far: consent → sources → Gmail discovery → account pages (connected
+//! So far: consent → sources → Gmail discovery (the agent's connector, or
+//! the tool's own connection) → account pages (connected
 //! apps and devices, read in the browser) → breach check → review (numbered
 //! list with suggestions) → approval (read-back + yes) → act (one card per
 //! approved step, each answered with `mark`; a revoke the page can show is
@@ -16,6 +17,8 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::audit::{Event, NewEntry};
 use crate::error::{Error, Result};
+use crate::gmail_auth::{self, Connection};
+use crate::gmail_scan;
 use crate::model::{Account, AccountType};
 use crate::news;
 use crate::output::{AGENT_OUTPUT_LIMIT, ErrorCode};
@@ -32,6 +35,9 @@ use crate::store::{BreachCounts, Store, StoredChoice, Summary};
 
 /// Answer key for the Basic-mode consent.
 pub const CONSENT_KEY: &str = "consent";
+/// Answer key for the consent of users whose Gmail the tool reads itself:
+/// the agent sees the results, not the emails.
+pub const CONSENT_LIST_KEY: &str = "consent_list";
 /// Answer key for the chosen sources.
 pub const SOURCES_KEY: &str = "sources";
 /// Answer key recorded when the user or agent skips Gmail.
@@ -73,6 +79,9 @@ pub const GMAIL_FIELDS: [&str; 4] = ["message_id", "from", "subject", "date"];
 
 /// The consent text shown before anything is read.
 pub const CONSENT_TEXT: &str = "Before I start: in Basic mode I (your AI agent) will search your Gmail and read the sender, subject and date of matching emails (sign-ups, receipts, password resets, security alerts, notifications and newsletters). That information passes through your AI provider. The AccountSweep tool runs on this computer, stores only a summary locally, and never sends your data to its authors. Do you agree?";
+
+/// The consent text when the tool reads Gmail itself.
+pub const CONSENT_LIST_TEXT: &str = "Before I start: the AccountSweep tool reads your Gmail itself, with the connection you set up, so I (your AI agent) don't see your emails. I do see the results (names of sites, apps and devices, dates and suggestions) and the pages I open in your browser for you. That passes through your AI provider. The tool runs on this computer, stores only a summary locally, and never sends your data to its authors. Do you agree?";
 
 /// Workflow phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -171,6 +180,11 @@ pub enum Step {
         /// Command to record the answer (append the value).
         answer_with: Vec<String>,
     },
+    /// Something only the user can do, outside the chat.
+    HumanStep {
+        /// What to do, for the user.
+        say: String,
+    },
     /// Run Gmail searches with the agent's connector and pipe the results in.
     ConnectorRead {
         /// Connector to use.
@@ -237,6 +251,7 @@ impl Instruction {
         match &self.step {
             Step::Run { say, .. }
             | Step::AskUser { say, .. }
+            | Step::HumanStep { say }
             | Step::ConnectorRead { say, .. }
             | Step::BrowserRead { say, .. }
             | Step::BrowserAct { say, .. }
@@ -389,6 +404,91 @@ fn connector_read(pending: &[&Query], store: &Store) -> Result<Instruction> {
     }
 }
 
+/// Whether the tool reads Gmail itself: it is connected, or has read it
+/// (the user may remove the connection after the scan).
+fn own_gmail(store: &Store) -> Result<bool> {
+    Ok(gmail_auth::connection(store)? != Connection::None || gmail_scan::finished(store)?)
+}
+
+/// Whether everything chosen in Gmail has been read, by either way.
+pub fn gmail_read(store: &Store) -> Result<bool> {
+    Ok(if own_gmail(store)? {
+        gmail_scan::finished(store)?
+    } else {
+        pending_queries(store)?.is_empty()
+    })
+}
+
+/// The consent that applies: what the user is asked, and their answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// Answer key.
+    pub key: &'static str,
+    /// The question.
+    pub text: &'static str,
+    /// `yes`, `no`, or `None` (not asked yet).
+    pub answer: Option<String>,
+}
+
+/// The consent that applies now. Agreeing to Basic, where the agent reads
+/// email headers, covers the narrower one; a no to Basic doesn't answer it.
+pub fn consent(store: &Store) -> Result<Consent> {
+    let basic = store.answer(CONSENT_KEY)?;
+    if basic.as_deref() != Some("yes") && own_gmail(store)? {
+        return Ok(Consent {
+            key: CONSENT_LIST_KEY,
+            text: CONSENT_LIST_TEXT,
+            answer: store.answer(CONSENT_LIST_KEY)?,
+        });
+    }
+    Ok(Consent {
+        key: CONSENT_KEY,
+        text: CONSENT_TEXT,
+        answer: basic,
+    })
+}
+
+/// Fail unless the user agreed to what the agent will see.
+pub(crate) fn ensure_consent(store: &Store) -> Result<()> {
+    if consent(store)?.answer.as_deref() == Some("yes") {
+        return Ok(());
+    }
+    Err(Error::coded(
+        ErrorCode::ConsentRequired,
+        "ask for consent first (run `accountsweep next --agent`)",
+    ))
+}
+
+const SIGN_IN_AGAIN_SAY: &str = "Your Gmail sign-in for AccountSweep has ended (Google ends it after 7 days while your OAuth client is in testing). Open a terminal, run `accountsweep auth gmail`, sign in in the browser window that opens, then tell me you're done. Or tell me to skip Gmail.";
+
+const SCAN_SAY: &str = "Reading your inbox's headers directly from Gmail. This takes several runs of about 90 seconds; no email is shown to me.";
+
+/// The next step to read Gmail with the tool's own connection, if any.
+fn own_scan_step(store: &Store) -> Result<Option<Instruction>> {
+    if gmail_scan::finished(store)? {
+        return Ok(None);
+    }
+    Ok(Some(Instruction::new(
+        Phase::Discover,
+        if gmail_auth::connection(store)? == Connection::Ended {
+            Step::HumanStep {
+                say: SIGN_IN_AGAIN_SAY.into(),
+            }
+        } else {
+            Step::Run {
+                command: cmd(&["scan", "gmail", "--agent"]),
+                say: SCAN_SAY.into(),
+            }
+        },
+    )))
+}
+
+/// The Gmail choice when the tool reads it itself.
+const OWN_GMAIL_CHOICE: Choice = Choice {
+    value: "gmail",
+    label: "My Gmail, read by the AccountSweep tool itself (your AI agent doesn't see your emails)",
+};
+
 const SOURCE_CHOICES: [Choice; 2] = [
     Choice {
         value: "gmail",
@@ -468,16 +568,17 @@ pub fn next(store: &Store) -> Result<Instruction> {
 
 /// [`next`] as of `now` (recommendations and approvals depend on the time).
 pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
-    match store.answer(CONSENT_KEY)?.as_deref() {
+    let consent = consent(store)?;
+    match consent.answer.as_deref() {
         None => {
             return Ok(Instruction::new(
                 Phase::Setup,
                 Step::AskUser {
-                    key: CONSENT_KEY,
-                    say: CONSENT_TEXT.into(),
+                    key: consent.key,
+                    say: consent.text.into(),
                     input: InputKind::YesNo,
                     options: Vec::new(),
-                    answer_with: cmd(&["answer", CONSENT_KEY]),
+                    answer_with: cmd(&["answer", consent.key]),
                 },
             ));
         }
@@ -486,20 +587,30 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
             return Ok(Instruction::new(
                 Phase::Report,
                 Step::Done {
-                    say: "Understood: nothing was read. Basic mode needs your agreement because your AI agent reads the email information. If you change your mind, run `accountsweep consent --reset` and start again.".into(),
+                    say: if consent.key == CONSENT_LIST_KEY {
+                        "Understood: I won't look at any results. You can use AccountSweep without me: run `accountsweep scan gmail`, then `accountsweep list` in your own terminal. If you change your mind, run `accountsweep consent --reset` and start again."
+                    } else {
+                        "Understood: nothing was read. Basic mode needs your agreement because your AI agent reads the email information. If you change your mind, run `accountsweep consent --reset` and start again."
+                    }
+                    .into(),
                 },
             ));
         }
     }
 
+    let own_gmail = own_gmail(store)?;
     let Some(sources) = store.answer(SOURCES_KEY)? else {
+        let mut options = SOURCE_CHOICES.to_vec();
+        if own_gmail {
+            options[0] = OWN_GMAIL_CHOICE;
+        }
         return Ok(Instruction::new(
             Phase::Sources,
             Step::AskUser {
                 key: SOURCES_KEY,
                 say: "What should I check?".into(),
                 input: InputKind::MultiChoice,
-                options: SOURCE_CHOICES.to_vec(),
+                options,
                 answer_with: cmd(&["answer", SOURCES_KEY]),
             },
         ));
@@ -507,9 +618,15 @@ pub fn next_at(store: &Store, now: OffsetDateTime) -> Result<Instruction> {
 
     let gmail_selected = sources.split(',').any(|s| s.trim() == "gmail");
     if gmail_selected && store.answer(GMAIL_SKIPPED_KEY)?.is_none() {
-        let pending = pending_queries(store)?;
-        if !pending.is_empty() {
-            return connector_read(&pending, store);
+        if own_gmail {
+            if let Some(step) = own_scan_step(store)? {
+                return Ok(step);
+            }
+        } else {
+            let pending = pending_queries(store)?;
+            if !pending.is_empty() {
+                return connector_read(&pending, store);
+            }
         }
     }
 
@@ -1140,12 +1257,7 @@ pub fn mark(
     reason: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<Marked> {
-    if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
-        return Err(Error::coded(
-            ErrorCode::ConsentRequired,
-            "ask for consent first (run `accountsweep next --agent`)",
-        ));
-    }
+    ensure_consent(store)?;
     let result = result.trim().to_ascii_lowercase();
     if !recipes::RESULTS.contains(&result.as_str()) {
         return Err(Error::coded(
@@ -1384,12 +1496,7 @@ pub fn approve_chat(
     reply: &str,
     now: OffsetDateTime,
 ) -> Result<ChatOutcome> {
-    if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
-        return Err(Error::coded(
-            ErrorCode::ConsentRequired,
-            "ask for consent first (run `accountsweep next --agent`)",
-        ));
-    }
+    ensure_consent(store)?;
     let list = ReviewList::new(store.accounts()?, now.date());
     if list.items.is_empty() || token != list.token {
         return Err(Error::coded(
@@ -1512,24 +1619,25 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
                 return Err(invalid(key, "yes or no"));
             }
         }
-        NEWS_KEY => {
-            if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
+        CONSENT_LIST_KEY => {
+            if !own_gmail(store)? {
                 return Err(Error::coded(
-                    ErrorCode::ConsentRequired,
-                    "ask for consent first (run `accountsweep next --agent`)",
+                    ErrorCode::InvalidAnswer,
+                    "that question is only for a Gmail connected with `accountsweep auth gmail`; run `accountsweep next --agent`",
                 ));
             }
             if value != "yes" && value != "no" {
                 return Err(invalid(key, "yes or no"));
             }
         }
-        SOURCES_KEY => {
-            if store.answer(CONSENT_KEY)?.as_deref() != Some("yes") {
-                return Err(Error::coded(
-                    ErrorCode::ConsentRequired,
-                    "ask for consent first (run `accountsweep next --agent`)",
-                ));
+        NEWS_KEY => {
+            ensure_consent(store)?;
+            if value != "yes" && value != "no" {
+                return Err(invalid(key, "yes or no"));
             }
+        }
+        SOURCES_KEY => {
+            ensure_consent(store)?;
             let chosen: Vec<&str> = value
                 .split(',')
                 .map(str::trim)
@@ -1559,6 +1667,8 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
     let entry = match (key, value.as_str()) {
         (CONSENT_KEY, "yes") => NewEntry::event(Event::ConsentGiven),
         (CONSENT_KEY, _) => NewEntry::event(Event::ConsentRefused),
+        (CONSENT_LIST_KEY, "yes") => NewEntry::with_detail(Event::ConsentGiven, "results_only"),
+        (CONSENT_LIST_KEY, _) => NewEntry::with_detail(Event::ConsentRefused, "results_only"),
         (NEWS_KEY, "yes") => NewEntry::event(Event::NewsAllowed),
         (NEWS_KEY, _) => NewEntry::event(Event::NewsRefused),
         _ => NewEntry::with_detail(Event::SourcesChosen, &value),
@@ -1569,10 +1679,16 @@ pub fn answer(store: &Store, key: &str, value: &str) -> Result<()> {
 /// Withdraw consent (`consent --reset`): the tool asks again before reading
 /// anything. Returns whether there was an answer to withdraw.
 pub fn withdraw_consent(store: &Store) -> Result<bool> {
-    if store.answer(CONSENT_KEY)?.is_none() {
+    let mut answered = false;
+    for key in [CONSENT_KEY, CONSENT_LIST_KEY] {
+        if store.answer(key)?.is_some() {
+            store.remove_answer(key)?;
+            answered = true;
+        }
+    }
+    if !answered {
         return Ok(false);
     }
-    store.remove_answer(CONSENT_KEY)?;
     store.log(&[NewEntry::event(Event::ConsentWithdrawn)])?;
     Ok(true)
 }

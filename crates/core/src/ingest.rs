@@ -224,136 +224,183 @@ fn ingest_gmail(store: &Store, input: &str) -> Result<IngestReport> {
     let today = OffsetDateTime::now_utc().date();
     let mut sightings = Vec::with_capacity(batch.items.len());
     for h in &batch.items {
-        let Some(sender) = parse_from(&h.from) else {
-            report.ignored_unparsed += 1;
-            continue;
+        let message = Message {
+            id: &h.message_id,
+            from: &h.from,
+            subject: h.subject.as_deref(),
+            seen_on: h.date.as_deref().and_then(parse_date),
         };
-        let subject = h.subject.as_deref();
-        if subject.is_none() && is_alert_sender(&sender, r) {
-            report.ignored_no_subject += 1;
-            continue;
-        }
-        let seen_on = h
-            .date
-            .as_deref()
-            .and_then(parse_date)
-            .or_else(|| date_from_gmail_id(&h.message_id, today))
-            .map(|d| d.to_string());
-        let message_hash = sha256_hex(&h.message_id, 32);
-        let sender_domain = registrable_domain(&sender.host);
-
-        if let Some(alert) = subject.and_then(|s| match_alert(&sender, s, r)) {
-            let kind = match alert.kind {
-                AlertKind::ThirdPartyApp => AccountType::ThirdPartyApp,
-                AlertKind::SignIn => AccountType::SignIn,
-            };
-            let provider_name = if alert.provider == "microsoft" {
-                "Microsoft"
-            } else {
-                "Google"
-            };
-            let site = match (&alert.label, kind) {
-                (Some(label), AccountType::SignIn) => format!("{provider_name} sign-in: {label}"),
-                (Some(label), _) => app_site_name(label, r),
-                (None, AccountType::SignIn) => format!("{provider_name} sign-ins"),
-                (None, _) => format!("{provider_name} connected apps (review)"),
-            };
-            let key = format!(
-                "alert|{}|{}|{}",
-                alert.provider,
-                kind.as_str(),
-                alert.label.as_deref().unwrap_or("").to_lowercase()
-            );
-            sightings.push(NewSighting {
-                account_id: account_id(&key),
-                site,
-                domain: Some(provider_domain(&alert.provider).to_string()),
-                kind,
-                label: alert.label,
-                provider: Some(alert.provider),
-                category: Category::SecurityAlert,
-                seen_on,
-                sender_domain,
-                message_hash,
-            });
-            continue;
-        }
-
-        // A service with its own item (Google One): all its mail counts as
-        // the service's category, whatever search found it (D122). The
-        // address only picks the item; it isn't stored.
-        let address = format!("{}@{}", sender.local, sender.host);
-        if let Some(service) = r.senders.services.get(&address) {
-            let domain = r
-                .senders
-                .aliases
-                .get(&sender_domain)
-                .cloned()
-                .unwrap_or_else(|| sender_domain.clone());
-            let key = format!("site|{domain}|service|{}", service.site.to_lowercase());
-            sightings.push(NewSighting {
-                account_id: account_id(&key),
-                site: service.site.clone(),
-                domain: Some(domain),
-                kind: AccountType::from_categories(&[service.category]),
-                label: None,
-                provider: None,
-                category: service.category,
-                seen_on,
-                sender_domain,
-                message_hash,
-            });
-            continue;
-        }
-
-        let (key, mut site, domain) = match classify_sender(&sender, r) {
-            SenderClass::Personal => {
-                report.ignored_personal += 1;
-                continue;
-            }
-            SenderClass::Site {
-                domain: Some(d),
-                site,
-            } => (format!("site|{d}"), site, Some(d)),
-            SenderClass::Site { domain: None, site } => {
-                (format!("site|relay:{}", site.to_lowercase()), site, None)
-            }
-            SenderClass::Publication {
-                platform,
-                key,
-                site,
-            } => (format!("site|{platform}|{key}"), site, Some(platform)),
+        // An alert search's mail that no alert rule knows isn't an alert.
+        let fallback = match query.category {
+            Category::SecurityAlert => Category::Other,
+            c => c,
         };
-        // The searched mailbox's own provider: mail from its services is the
-        // user's own account, and the name says so (D122).
-        if let Some(m) = &r.senders.mailbox
-            && key == format!("site|{}", m.domain)
-        {
-            site.clone_from(&m.site);
+        match sort_message(&message, Some(fallback), today) {
+            Sorted::Site(sighting) => sightings.push(*sighting),
+            Sorted::Personal => report.ignored_personal += 1,
+            Sorted::Unparsed => report.ignored_unparsed += 1,
+            Sorted::NoSubject => report.ignored_no_subject += 1,
         }
-        let category =
-            subject
-                .and_then(|s| classify_subject(s, r))
-                .unwrap_or(match query.category {
-                    Category::SecurityAlert => Category::Other,
-                    c => c,
-                });
-        sightings.push(NewSighting {
-            account_id: account_id(&key),
-            site,
-            domain,
-            kind: AccountType::from_categories(&[category]),
-            label: None,
-            provider: None,
-            category,
-            seen_on,
-            sender_domain,
-            message_hash,
-        });
     }
 
     report.stored = store.ingest_batch(&batch.query_id, report.received, &sightings)?;
     report.items_total = store.summary()?.total;
     report.queries_left = u32::try_from(flow::pending_queries(store)?.len()).unwrap_or(u32::MAX);
     Ok(report)
+}
+
+/// A message's headers, from whoever read them.
+pub(crate) struct Message<'a> {
+    /// Gmail id.
+    pub id: &'a str,
+    /// `From` header.
+    pub from: &'a str,
+    /// Subject, if known.
+    pub subject: Option<&'a str>,
+    /// Its date, if known (else it is read from the id).
+    pub seen_on: Option<time::Date>,
+}
+
+/// What a message is about.
+pub(crate) enum Sorted {
+    /// A site, app or sign-in: what to store about it.
+    Site(Box<NewSighting>),
+    /// Mail from a person: ignored.
+    Personal,
+    /// The sender can't be read: ignored.
+    Unparsed,
+    /// Security-alert mail without a subject: can't be sorted.
+    NoSubject,
+}
+
+/// The hash a message is known by; its id isn't stored.
+pub(crate) fn message_hash(id: &str) -> String {
+    sha256_hex(id, 32)
+}
+
+/// Sort one message by its headers. `fallback` is its category when the
+/// subject says nothing.
+pub(crate) fn sort_message(
+    message: &Message<'_>,
+    fallback: Option<Category>,
+    today: time::Date,
+) -> Sorted {
+    let r = rules();
+    let Some(sender) = parse_from(message.from) else {
+        return Sorted::Unparsed;
+    };
+    let subject = message.subject;
+    if subject.is_none() && is_alert_sender(&sender, r) {
+        return Sorted::NoSubject;
+    }
+    let seen_on = message
+        .seen_on
+        .or_else(|| date_from_gmail_id(message.id, today))
+        .map(|d| d.to_string());
+    let message_hash = message_hash(message.id);
+    let sender_domain = registrable_domain(&sender.host);
+
+    if let Some(alert) = subject.and_then(|s| match_alert(&sender, s, r)) {
+        let kind = match alert.kind {
+            AlertKind::ThirdPartyApp => AccountType::ThirdPartyApp,
+            AlertKind::SignIn => AccountType::SignIn,
+        };
+        let provider_name = if alert.provider == "microsoft" {
+            "Microsoft"
+        } else {
+            "Google"
+        };
+        let site = match (&alert.label, kind) {
+            (Some(label), AccountType::SignIn) => format!("{provider_name} sign-in: {label}"),
+            (Some(label), _) => app_site_name(label, r),
+            (None, AccountType::SignIn) => format!("{provider_name} sign-ins"),
+            (None, _) => format!("{provider_name} connected apps (review)"),
+        };
+        let key = format!(
+            "alert|{}|{}|{}",
+            alert.provider,
+            kind.as_str(),
+            alert.label.as_deref().unwrap_or("").to_lowercase()
+        );
+        return Sorted::Site(Box::new(NewSighting {
+            account_id: account_id(&key),
+            site,
+            domain: Some(provider_domain(&alert.provider).to_string()),
+            kind,
+            label: alert.label,
+            provider: Some(alert.provider),
+            category: Category::SecurityAlert,
+            seen_on,
+            sender_domain,
+            message_hash,
+        }));
+    }
+
+    // A service with its own item (Google One): all its mail counts as
+    // the service's category, whatever search found it (D122). The
+    // address only picks the item; it isn't stored.
+    let address = format!("{}@{}", sender.local, sender.host);
+    if let Some(service) = r.senders.services.get(&address) {
+        let domain = r
+            .senders
+            .aliases
+            .get(&sender_domain)
+            .cloned()
+            .unwrap_or_else(|| sender_domain.clone());
+        let key = format!("site|{domain}|service|{}", service.site.to_lowercase());
+        return Sorted::Site(Box::new(NewSighting {
+            account_id: account_id(&key),
+            site: service.site.clone(),
+            domain: Some(domain),
+            kind: AccountType::from_categories(&[service.category]),
+            label: None,
+            provider: None,
+            category: service.category,
+            seen_on,
+            sender_domain,
+            message_hash,
+        }));
+    }
+
+    let (key, mut site, domain) = match classify_sender(&sender, r) {
+        SenderClass::Personal => {
+            return Sorted::Personal;
+        }
+        SenderClass::Site {
+            domain: Some(d),
+            site,
+        } => (format!("site|{d}"), site, Some(d)),
+        SenderClass::Site { domain: None, site } => {
+            (format!("site|relay:{}", site.to_lowercase()), site, None)
+        }
+        SenderClass::Publication {
+            platform,
+            key,
+            site,
+        } => (format!("site|{platform}|{key}"), site, Some(platform)),
+    };
+    // The searched mailbox's own provider: mail from its services is the
+    // user's own account, and the name says so (D122).
+    if let Some(m) = &r.senders.mailbox
+        && key == format!("site|{}", m.domain)
+    {
+        site.clone_from(&m.site);
+    }
+    // Without a fallback (the tool's own scan of the whole inbox), mail that
+    // shows no sign of coming from a service is someone's, not a site's.
+    let Some(category) = subject.and_then(|s| classify_subject(s, r)).or(fallback) else {
+        return Sorted::Personal;
+    };
+    Sorted::Site(Box::new(NewSighting {
+        account_id: account_id(&key),
+        site,
+        domain,
+        kind: AccountType::from_categories(&[category]),
+        label: None,
+        provider: None,
+        category,
+        seen_on,
+        sender_domain,
+        message_hash,
+    }))
 }

@@ -1023,3 +1023,20 @@ fn account_pages_and_a_checked_revoke_stay_within_budget() {
         "{say}"
     );
 }
+
+#[test]
+fn the_gmail_connection_is_off_until_the_user_sets_it_up() {
+    let mut s = AgentSession::new("gmail-off");
+    let status = s.call(&["auth", "status"], None);
+    assert_eq!(status["data"]["gmail"], "none");
+    assert_eq!(status["data"]["scanned"], false);
+    assert_eq!(
+        s.call(&["scan", "gmail"], None)["error"]["code"],
+        "SIGN_IN_REQUIRED"
+    );
+    // Signing in is for the user's own terminal.
+    let e = s.call(&["auth", "gmail"], None);
+    assert_eq!(e["error"]["code"], "USAGE");
+    assert_eq!(e["command"], "auth gmail");
+    assert_eq!(s.call(&["purge", "--yes"], None)["data"]["deleted"], true);
+}

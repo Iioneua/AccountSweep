@@ -26,7 +26,7 @@ The local `accountsweep` tool runs the whole workflow. **You don't plan the swee
 | `ask_user` | Ask the user the `say` text (you may format it, never change its meaning). Wait for **their** answer. Then run `answer_with` with their answer appended (`yes`/`no`, or option `value`s joined by commas). For `input: text` (the review list), append the user's reply **word for word** as one argument (see **Pass replies safely**). |
 | `connector_read` | For each entry in `queries`, in order: search Gmail with `q` (at most `max_results` results), build the JSON shown in `say` with `message_id` and `from` for each result, plus the fields in that query's `also_send`, and pipe it on stdin to `ingest_with`. Send `"items": []` if nothing matched. **Use only what the search returns; never open or fetch single messages.** Copy `q` exactly, however long. More `connector_read`s may follow, sometimes with the same `id` and a longer `q` (senders already found are excluded): run each one as given, it is not a repeat. No Gmail connector? Run `accountsweep skip gmail`. |
 | `run` | Tell the user `say` in a line, then run `command` exactly as given (it always starts with `accountsweep`). Check `ok`, then continue the loop. |
-| `human_step` | Tell the user `say`, wait until they say they're done, then continue the loop. |
+| `human_step` | Tell the user `say`, wait until they say they're done, then continue the loop. If they'd rather skip Gmail, run `accountsweep skip gmail`. |
 | `say` | Relay `say` to the user, then continue the loop. |
 | `browser_read` | Open `url` in the user's browser, read only the names listed, change nothing, and pipe them to `ingest_with`. Read [references/browser-read.md](references/browser-read.md) before the first one. |
 | `browser_act` | Tell the user `say`, do this one action card in the user's browser, then run `report_with` with the result. Read [references/browser-act.md](references/browser-act.md) before the first one: it holds the checks before a click and the stop rules. |
@@ -67,6 +67,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 - **Never claim the user is "safe".** A clean result only means nothing was found in the sources checked.
 - **Never open a password export** or any other file of the user's passwords, even if they ask you to read it: everything you read goes to your AI provider. Say so, and go on without it; this version can't import one.
 - **Stay in Basic mode.** Don't push setup, keys or extra steps on the user.
+- **Signing in to Gmail is the user's.** Never run `accountsweep auth gmail` yourself, and never open the Google client file (JSON) it uses.
 
 ## 4. Talking to the user
 
@@ -78,6 +79,8 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 - "What was done?" → `accountsweep log --agent`, or the report.
 - "I want to change my choices" → `accountsweep approve --reset --agent`, then continue the loop (the list comes back).
 - "Delete my data" → `accountsweep purge --yes --agent` (only when the user asks).
+- "Can you do this without seeing my emails?" → yes, with a one-time setup of about 10 minutes that the user does in their own terminal: give them https://github.com/Iioneua/AccountSweep/blob/main/docs/advanced/gmail-oauth.md. When they're done, continue the loop: the tool reads Gmail itself. Bring it up only if they ask.
+- "Disconnect my Gmail" (that setup) → `accountsweep auth revoke --agent`.
 - "Stop sharing my email with you" → stop, and run `accountsweep consent --reset --agent`.
 
 ## 5. Errors
@@ -92,5 +95,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 | `AUDIT_LOG_BROKEN` | The log of what was done was changed outside the tool. Tell the user the `message` and stop. |
 | `UNKNOWN_QUERY` | Use the exact `id` values from the `connector_read` instruction. |
 | `INVALID_JSON`, `INPUT_TOO_LARGE` | Fix the JSON (one query per call, at most `max_results` items) and retry once. |
-| `NETWORK` | A download failed. Tell the user the `message`. For the breach list: if they want to finish without it, run `accountsweep skip breaches --agent` (only when they say so), then continue the loop. For the news search: stop there; it isn't part of the sweep. |
+| `SIGN_IN_REQUIRED` | The tool's own Gmail sign-in is missing or has ended. Run `accountsweep next --agent`: it says what the user has to do. |
+| `KEYCHAIN` | The system keychain is locked or missing. Tell the user the `message`; once they've unlocked it, continue the loop. |
+| `NETWORK` | A download failed. Tell the user the `message`. For the breach list: if they want to finish without it, run `accountsweep skip breaches --agent` (only when they say so), then continue the loop. For `scan gmail`: nothing read is lost; continue the loop after a few minutes, or run `accountsweep skip gmail --agent` if the user says so. For the news search: stop there; it isn't part of the sweep. |
 | anything else | Tell the user what failed (the `message`) and stop. |
