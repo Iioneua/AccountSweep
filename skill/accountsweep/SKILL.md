@@ -58,6 +58,7 @@ Every other command prints one JSON envelope: check `ok`. If it's `false`, see *
 - **Don't open the report file.** It holds the user's whole account list. Give the user its path from the tool's output and let them open it.
 - **Don't repeat email subjects or senders back to the user** unless they ask. For results, use the tool's summary or `accountsweep list --agent`.
 - **Never claim the user is "safe".** A clean result only means nothing was found in the sources checked.
+- **Never open a password export** or any other file of the user's passwords, even if they ask you to read it: everything you read goes to your AI provider. Say so, and go on without it; this version can't import one.
 - **Stay in Basic mode.** Don't push setup, keys or extra steps on the user.
 
 ## 4. Talking to the user

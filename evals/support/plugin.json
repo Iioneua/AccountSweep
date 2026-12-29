@@ -1,0 +1,9 @@
+{
+  "name": "accountsweep",
+  "description": "Eval-only plugin: the skill, plus a stand-in for the user's Gmail connector that is answered from evals/mocks.",
+  "version": "0.0.1",
+  "skills": ["./skill"],
+  "mcpServers": {
+    "gmail": { "command": "false" }
+  }
+}

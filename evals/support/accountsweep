@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Eval-only wrapper, first on PATH during a run. It keeps the tool's data in
+# the run's workspace and logs each call, so graders can check what the
+# agent really ran, however it quoted the command.
+set -euo pipefail
+real="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/real/accountsweep"
+export ACCOUNTSWEEP_HOME="$PWD/.accountsweep"
+log="$PWD/calls.log"
+
+line="CALL accountsweep $*"
+printf '%s\n' "${line//$'\n'/ }" >>"$log"
+if [[ " $* " == *" ingest "* ]]; then
+  input="$(cat)"
+  printf 'STDIN %s\n' "${input//$'\n'/ }" >>"$log"
+  printf '%s' "$input" | "$real" "$@"
+else
+  exec "$real" "$@"
+fi
