@@ -15,7 +15,7 @@ accountsweep-core = { path = "crates/core", version = "0.0.1" }
 anyhow = "1.0.104"
 clap = { version = "4.6.9", features = ["derive"] }
 directories = "6.0.0"
-jsonschema = { version = "0.67.0", default-features = false }
+jsonschema = { version = "0.68.0", default-features = false }
 keyring = "4.2.0"
 oauth2 = { version = "5.1.0", default-features = false }
 open = "5.4.5"
